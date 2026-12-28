@@ -2204,18 +2204,26 @@ tr[tabindex='0']:focus-visible {
   z-index: 60;
 }
 
-.export-menu a {
+.export-menu a,
+.export-menu .export-menu-btn {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  width: 100%;
   padding: 9px 12px;
+  border: 0;
+  background: transparent;
   text-decoration: none;
+  text-align: left;
   color: var(--text-primary);
   border-radius: 10px;
   font-size: 13px;
+  font-family: inherit;
+  cursor: pointer;
 }
 
-.export-menu a:hover {
+.export-menu a:hover,
+.export-menu .export-menu-btn:hover {
   background: var(--bg-sand);
 }
 
@@ -2345,7 +2353,7 @@ dialog.ar-handoff-dialog {
   color: var(--text-primary);
 }
 
-/* ---------- Touch Measure Target Reticle ---------- */
+/* ---------- Precision Target Loupe & Reticle ---------- */
 .touch-measure-reticle {
   position: absolute;
   top: 0;
@@ -2360,6 +2368,162 @@ dialog.ar-handoff-dialog {
 
 .touch-measure-reticle.is-snapped {
   color: #c28228;
+}
+
+.measure-loupe-badge {
+  position: absolute;
+  top: 0;
+  left: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  border-radius: var(--radius-pill);
+  background: rgba(255, 255, 255, 0.94);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  border: 1px solid rgba(28, 27, 25, 0.16);
+  box-shadow: 0 6px 20px rgba(28, 27, 25, 0.16);
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  pointer-events: none;
+  z-index: 22;
+}
+
+.measure-loupe-badge.is-snapped {
+  border-color: #c28228;
+  background: rgba(255, 252, 246, 0.96);
+}
+
+.loupe-target {
+  letter-spacing: 0.01em;
+}
+
+.loupe-distance {
+  padding-left: 8px;
+  border-left: 1px solid var(--border-strong);
+  color: #8a5b1e;
+  font-weight: 700;
+}
+
+/* ---------- Loop 6 Inspector Polish ---------- */
+.metrics-export-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.recent-reconstructions-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.history-meta {
+  font-size: 11px;
+}
+
+.gyro-control-block {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.gyro-notice {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--text-muted);
+}
+
+/* Native accessible range slider styled per Modern Web Guidance */
+input[type='range'].studio-range {
+  --slider-track-size: 6px;
+  --slider-thumb-size: 16px;
+  --slider-track-radius: 999px;
+  --slider-thumb-radius: 50%;
+  --slider-track-color: #cfc8bc;
+  --slider-fill-color: var(--accent-charcoal);
+  --slider-thumb-color: var(--accent-charcoal);
+  --slider-direction: to right;
+  --attr-min: 0;
+  --attr-max: 100;
+  --control-value: 50;
+  --slider-progress: calc(
+    progress(var(--control-value), var(--attr-min), var(--attr-max)) * 100%
+  );
+
+  appearance: none;
+  inline-size: 100%;
+  block-size: 32px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  cursor: pointer;
+}
+
+@supports not (opacity: progress(1, 0, 100)) {
+  input[type='range'].studio-range {
+    --slider-progress: calc(
+      (var(--control-value) - var(--attr-min)) /
+        (var(--attr-max) - var(--attr-min)) * 100%
+    );
+  }
+}
+
+input[type='range'].studio-range::-webkit-slider-runnable-track {
+  block-size: var(--slider-track-size);
+  border: 0;
+  border-radius: var(--slider-track-radius);
+  background: linear-gradient(
+    var(--slider-direction),
+    var(--slider-fill-color) var(--slider-progress),
+    var(--slider-track-color) var(--slider-progress)
+  );
+}
+
+input[type='range'].studio-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  inline-size: var(--slider-thumb-size);
+  block-size: var(--slider-thumb-size);
+  margin-block-start: calc((var(--slider-track-size) - var(--slider-thumb-size)) / 2);
+  border: 2px solid #ffffff;
+  border-radius: var(--slider-thumb-radius);
+  background: var(--slider-thumb-color);
+  box-shadow: 0 1px 4px rgba(28, 27, 25, 0.28);
+}
+
+input[type='range'].studio-range::-moz-range-track {
+  block-size: var(--slider-track-size);
+  border: 0;
+  border-radius: var(--slider-track-radius);
+  background: var(--slider-track-color);
+}
+
+input[type='range'].studio-range::-moz-range-progress {
+  block-size: var(--slider-track-size);
+  border-radius: var(--slider-track-radius);
+  background: var(--slider-fill-color);
+}
+
+input[type='range'].studio-range::-moz-range-thumb {
+  inline-size: var(--slider-thumb-size);
+  block-size: var(--slider-thumb-size);
+  border: 2px solid #ffffff;
+  border-radius: var(--slider-thumb-radius);
+  background: var(--slider-thumb-color);
+  box-shadow: 0 1px 4px rgba(28, 27, 25, 0.28);
+}
+
+input[type='range'].studio-range:focus-visible {
+  outline: 2px solid var(--accent-charcoal);
+  outline-offset: 4px;
 }
 
 .mobile-inline-chrome {
@@ -2401,6 +2565,7 @@ dialog.ar-handoff-dialog {
   .measure-chip-action,
   .ar-secondary-text-link,
   .spec-sheet-btn,
+  .gyro-inline-pill,
   .pill-btn,
   .text-btn {
     min-height: 44px;
@@ -2420,6 +2585,10 @@ dialog.ar-handoff-dialog {
 
   .toggle-row {
     min-height: 44px;
+  }
+
+  input[type='range'].studio-range {
+    block-size: 44px;
   }
 }
 

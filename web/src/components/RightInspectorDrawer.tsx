@@ -1,6 +1,8 @@
+import type { CSSProperties } from 'react';
 import { useState } from 'react';
 import { resolveArtifactUrl } from '../api/client';
 import type {
+  CameraMode,
   LightingAtmosphere,
   MeasurementAnnotation,
   QualityMetrics,
@@ -25,6 +27,7 @@ import { CloseIcon, TrashIcon } from './Icons';
 interface RightInspectorDrawerProps {
   open: boolean;
   onClose: () => void;
+  cameraMode?: CameraMode;
   measurements: RoomMeasurements | null;
   artifacts: ReconstructionArtifacts | null | undefined;
   revision?: number | null;
@@ -41,6 +44,13 @@ interface RightInspectorDrawerProps {
   onLightingChange: (preset: LightingAtmosphere) => void;
   exposure: number;
   onExposureChange: (exposure: number) => void;
+  fovDeg?: number;
+  onFovDegChange?: (fovDeg: number) => void;
+  gyroSupported?: boolean;
+  gyroEnabled?: boolean;
+  gyroNotice?: string | null;
+  onToggleGyro?: () => void;
+  onSaveSnapshot?: () => void;
   ceilingCutaway: boolean;
   onCeilingCutawayChange: (enabled: boolean) => void;
   showWallLabels: boolean;
@@ -91,6 +101,7 @@ function detectPreferredArPlatform(): 'ios' | 'android' | 'desktop' {
 export function RightInspectorDrawer({
   open,
   onClose,
+  cameraMode = 'dollhouse',
   measurements,
   artifacts,
   revision,
@@ -107,6 +118,13 @@ export function RightInspectorDrawer({
   onLightingChange,
   exposure,
   onExposureChange,
+  fovDeg = 60,
+  onFovDegChange,
+  gyroSupported = false,
+  gyroEnabled = false,
+  gyroNotice = null,
+  onToggleGyro,
+  onSaveSnapshot,
   ceilingCutaway,
   onCeilingCutawayChange,
   showWallLabels,
@@ -268,20 +286,31 @@ export function RightInspectorDrawer({
           ) : null}
 
           {measurements ? (
-            <button
-              type="button"
-              className="btn-secondary btn-sm full-width spec-sheet-btn"
-              onClick={() =>
-                downloadSpecSheet({
-                  title: sessionTitle ?? measurements.room_id,
-                  measurements,
-                  unitSystem,
-                  qualityMetrics,
-                })
-              }
-            >
-              Download Spec Sheet
-            </button>
+            <div className="metrics-export-actions">
+              <button
+                type="button"
+                className="btn-secondary btn-sm full-width spec-sheet-btn"
+                onClick={() =>
+                  downloadSpecSheet({
+                    title: sessionTitle ?? measurements.room_id,
+                    measurements,
+                    unitSystem,
+                    qualityMetrics,
+                  })
+                }
+              >
+                Download Spec Sheet
+              </button>
+              {onSaveSnapshot ? (
+                <button
+                  type="button"
+                  className="btn-secondary btn-sm full-width spec-sheet-btn"
+                  onClick={onSaveSnapshot}
+                >
+                  Save Photo
+                </button>
+              ) : null}
+            </div>
           ) : null}
         </section>
       ) : (
@@ -582,13 +611,74 @@ export function RightInspectorDrawer({
                 </div>
                 <input
                   type="range"
+                  className="studio-range"
                   min={0.6}
                   max={1.8}
                   step={0.02}
                   value={exposure}
+                  aria-valuetext={`${exposure.toFixed(2)} EV`}
+                  style={
+                    {
+                      '--attr-min': 0.6,
+                      '--attr-max': 1.8,
+                      '--control-value': exposure,
+                    } as CSSProperties
+                  }
                   onChange={(e) => onExposureChange(Number(e.target.value))}
                 />
               </label>
+
+              {onFovDegChange ? (
+                <label className="slider-row">
+                  <div className="section-row-between">
+                    <span>Lens FOV</span>
+                    <span className="mono-value">{Math.round(fovDeg)}°</span>
+                  </div>
+                  <input
+                    type="range"
+                    className="studio-range"
+                    aria-label="Lens FOV"
+                    min={52}
+                    max={74}
+                    step={1}
+                    value={Math.round(fovDeg)}
+                    aria-valuetext={`${Math.round(fovDeg)} degrees`}
+                    style={
+                      {
+                        '--attr-min': 52,
+                        '--attr-max': 74,
+                        '--control-value': Math.round(fovDeg),
+                      } as CSSProperties
+                    }
+                    onChange={(e) => onFovDegChange(Number(e.target.value))}
+                  />
+                </label>
+              ) : null}
+
+              {cameraMode === 'fpv' && onToggleGyro ? (
+                <div className="gyro-control-block">
+                  <div className="toggle-row">
+                    <span>Magic-window look</span>
+                    <button
+                      type="button"
+                      className={`calm-pill-btn calm-pill-sm gyro-inline-pill ${gyroEnabled ? 'is-active' : ''}`}
+                      aria-pressed={gyroEnabled}
+                      onClick={onToggleGyro}
+                    >
+                      {gyroEnabled ? 'Gyro On' : 'Gyro'}
+                    </button>
+                  </div>
+                  {gyroNotice ? (
+                    <p className="gyro-notice" role="status" aria-live="polite">
+                      {gyroNotice}
+                    </p>
+                  ) : !gyroSupported ? (
+                    <p className="gyro-notice">
+                      Motion sensor unavailable on this device. Drag to look around.
+                    </p>
+                  ) : null}
+                </div>
+              ) : null}
 
               <label className="toggle-row">
                 <span>Dollhouse ceiling cutaway</span>

@@ -22,6 +22,7 @@ interface TopStudioBarProps {
   measureActive: boolean;
   onToggleMeasure: () => void;
   onNewCapture: () => void;
+  onSaveSnapshot?: () => void;
 }
 
 const CAMERA_MODES: Array<{ id: CameraMode; label: string }> = [
@@ -46,6 +47,7 @@ export function TopStudioBar({
   measureActive,
   onToggleMeasure,
   onNewCapture,
+  onSaveSnapshot,
 }: TopStudioBarProps) {
   const [exportOpen, setExportOpen] = useState(false);
   const exportRef = useRef<HTMLDivElement>(null);
@@ -268,6 +270,20 @@ export function TopStudioBar({
                     <span>Measurements Data</span>
                     <span className="mono-muted">.json</span>
                   </a>
+                  {onSaveSnapshot ? (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="export-menu-btn"
+                      onClick={() => {
+                        setExportOpen(false);
+                        onSaveSnapshot();
+                      }}
+                    >
+                      <span>Save Photo</span>
+                      <span className="mono-muted">.png</span>
+                    </button>
+                  ) : null}
                 </div>
               ) : null}
             </div>

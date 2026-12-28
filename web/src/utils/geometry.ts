@@ -1408,3 +1408,171 @@ export function computeFloorplanLabelLayout(
     fontSize: fits ? fontSize : 0,
   };
 }
+
+export interface InteriorLampMoodPreset {
+  emissiveHex: number;
+  emissiveIntensity: number;
+  pointLightColorHex: number;
+  pointLightIntensity: number;
+  pointLightDistance: number;
+  pointLightDecay: number;
+}
+
+/**
+ * Returns mood-reactive emissive intensity for `interior_lamp_bulb` materials and
+ * soft warm PointLight parameters at detected lamp/pendant positions.
+ */
+export function getInteriorLampMoodPreset(
+  lighting: LightingAtmosphere,
+): InteriorLampMoodPreset {
+  switch (lighting) {
+    case 'evening_warm':
+      return {
+        emissiveHex: 0xffcf96,
+        emissiveIntensity: 1.8,
+        pointLightColorHex: 0xffcf96,
+        pointLightIntensity: 6.5,
+        pointLightDistance: 4.5,
+        pointLightDecay: 2,
+      };
+    case 'golden_hour':
+      return {
+        emissiveHex: 0xffcf96,
+        emissiveIntensity: 0.7,
+        pointLightColorHex: 0xffcf96,
+        pointLightIntensity: 2.6,
+        pointLightDistance: 4.5,
+        pointLightDecay: 2,
+      };
+    case 'studio_neutral':
+      return {
+        emissiveHex: 0xffe1b8,
+        emissiveIntensity: 0.2,
+        pointLightColorHex: 0xffcf96,
+        pointLightIntensity: 0,
+        pointLightDistance: 4.5,
+        pointLightDecay: 2,
+      };
+    case 'daylight':
+    default:
+      return {
+        emissiveHex: 0xffdca8,
+        emissiveIntensity: 0.15,
+        pointLightColorHex: 0xffcf96,
+        pointLightIntensity: 0,
+        pointLightDistance: 4.5,
+        pointLightDecay: 2,
+      };
+  }
+}
+
+/**
+ * Resolves the owning wall ID (`wall_N`) for trims, curtains, baseboards, wall caps,
+ * windows, and doors so Dollhouse wall cutaway hides attached geometry cleanly.
+ */
+export function extractWallIdFromAttachment(
+  nodeName: string,
+  userDataWallId?: unknown,
+  openingToWallId?: ReadonlyMap<string, string>,
+): string | null {
+  if (typeof userDataWallId === 'string') {
+    const trimmed = userDataWallId.trim();
+    if (trimmed.length > 0) {
+      if (trimmed.startsWith('wall_')) return trimmed;
+      if (/^\d+$/.test(trimmed)) return `wall_${trimmed}`;
+      return trimmed;
+    }
+  } else if (typeof userDataWallId === 'number' && Number.isInteger(userDataWallId) && userDataWallId >= 0) {
+    return `wall_${userDataWallId}`;
+  }
+
+  const capMatch = nodeName.match(/^trim_wall_cap_(\d+)$/);
+  if (capMatch) return `wall_${capMatch[1]}`;
+
+  const baseMatch = nodeName.match(/^trim_baseboard_(\d+)$/);
+  if (baseMatch) return `wall_${baseMatch[1]}`;
+
+  const curtainWallMatch = nodeName.match(/^trim_curtain_wall_(\d+)(?:_\d+)?$/);
+  if (curtainWallMatch) return `wall_${curtainWallMatch[1]}`;
+
+  const curtainIdxMatch = nodeName.match(/^trim_curtain_(\d+)(?:_\d+)?$/);
+  if (curtainIdxMatch) return `wall_${curtainIdxMatch[1]}`;
+
+  if (openingToWallId) {
+    const mapped = openingToWallId.get(nodeName);
+    if (mapped) return mapped;
+  }
+
+  return null;
+}
+
+/**
+ * Returns true for nodes that must hide when Dollhouse ceiling cutaway is active
+ * (ceiling planes and overhead ceiling-mounted `fixture_pendant_*` stems).
+ * Floor/table `fixture_lamp_*` nodes intentionally return false so they remain visible.
+ */
+export function isCeilingCutawayFixture(nodeName: string): boolean {
+  return (
+    nodeName === 'ceiling' ||
+    nodeName.startsWith('ceiling_') ||
+    nodeName.startsWith('fixture_pendant_')
+  );
+}
+
+/**
+ * Formats a concise human-readable snap target badge for Measure Mode's Precision Target Loupe.
+ */
+export function formatMeasureTargetBadge(
+  snapped: boolean,
+  targetId: string | null,
+  snapCandidates?: readonly SnapCandidate[],
+): 'Wall Corner' | 'Floor Edge' | 'Furniture Corner' | 'Surface' {
+  if (!snapped || !targetId) return 'Surface';
+
+  const matched = snapCandidates?.find((c) => c.id === targetId);
+  if (matched) {
+    if (matched.kind === 'furniture') return 'Furniture Corner';
+    if (matched.kind === 'midpoint') return 'Floor Edge';
+    if (matched.kind === 'corner' || matched.kind === 'opening') return 'Wall Corner';
+  }
+
+  const lower = targetId.toLowerCase();
+  if (lower.startsWith('furniture_')) return 'Furniture Corner';
+  if (lower.includes('_mid_') || lower.includes('floor_edge')) return 'Floor Edge';
+  if (
+    lower.startsWith('corner_') ||
+    lower.startsWith('window_') ||
+    lower.startsWith('door_') ||
+    lower.startsWith('wall_')
+  ) {
+    return 'Wall Corner';
+  }
+  return 'Surface';
+}
+
+/**
+ * Builds a clean lowercase PNG filename for frameless 3D snapshot capture.
+ */
+export function computeSnapshotFilename(
+  roomLabel: string | null | undefined,
+  cameraMode: string,
+): string {
+  const safeRoom = (roomLabel || 'room')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '') || 'room';
+  const safeMode = (cameraMode || 'view')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '') || 'view';
+  return `roomtwin-${safeRoom}-${safeMode}.png`;
+}
+
+/**
+ * Clamps the architectural camera vertical FOV slider smoothly within [52, 74] degrees.
+ */
+export function clampArchitecturalFov(fovDeg: number): number {
+  if (!Number.isFinite(fovDeg)) return 60;
+  return Math.min(74, Math.max(52, Math.round(fovDeg)));
+}
+

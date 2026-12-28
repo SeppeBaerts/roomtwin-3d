@@ -363,6 +363,48 @@ export function LeftCaptureDrawer({
                 })}
               </div>
             )}
+
+            {sessions.some((s) => s.status === 'completed') ? (
+              <div className="recent-reconstructions-section" aria-label="Recent reconstructions">
+                <div className="section-row-between divider-top">
+                  <span className="section-label">Recent Reconstructions</span>
+                  <button
+                    type="button"
+                    className="text-btn"
+                    onClick={() => setDrawerTab('sessions')}
+                  >
+                    All ({sessions.length})
+                  </button>
+                </div>
+                <div className="session-history-list">
+                  {sessions
+                    .filter((item) => item.status === 'completed')
+                    .slice(0, 4)
+                    .map((item) => (
+                      <button
+                        key={item.session_id}
+                        type="button"
+                        className={`history-row ${
+                          activeSession?.session_id === item.session_id ? 'is-active' : ''
+                        }`}
+                        onClick={() => onSelectSession(item.session_id)}
+                      >
+                        <div className="section-row-between">
+                          <span className="history-name" title={item.name}>
+                            {item.name}
+                          </span>
+                          <span className="mono-muted">
+                            {activeSession?.session_id === item.session_id ? 'Active' : 'Open'}
+                          </span>
+                        </div>
+                        <span className="mono-muted history-meta">
+                          {formatSensorMode(item.sensor_mode)}
+                        </span>
+                      </button>
+                    ))}
+                </div>
+              </div>
+            ) : null}
           </section>
         ) : null}
 

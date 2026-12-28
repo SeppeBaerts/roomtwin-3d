@@ -14,7 +14,12 @@ export type PipelineStage =
   | 'completed'
   | 'failed';
 
-export type DatasetId = 'modern_living_room' | 'l_shaped_kitchen' | 'master_bedroom';
+export type DatasetId =
+  | 'modern_living_room'
+  | 'l_shaped_kitchen'
+  | 'master_bedroom'
+  | 'corner_sunlit_studio'
+  | (string & {});
 
 export type Vec2 = [number, number];
 export type Vec3 = [number, number, number];
@@ -323,6 +328,9 @@ export interface ViewerDebugState {
   plyLoaded: boolean;
   webglError: string | null;
   tourActive?: boolean;
+  gyroActive?: boolean;
+  lampBulbIntensity?: number;
+  lampPointLightCount?: number;
 }
 
 export interface RoomTwinViewerHandle {
@@ -333,6 +341,8 @@ export interface RoomTwinViewerHandle {
   setLighting: (preset: LightingAtmosphere) => void;
   setExposure: (exposure: number) => void;
   setCeilingCutaway: (enabled: boolean) => void;
+  setFovDeg?: (fovDeg: number) => void;
+  captureSnapshotDataUrl?: () => string | null;
   teleportTo: (x: number, z: number) => void;
   focusEntity: (nodeName: string) => void;
   setPhotoFrame: (frameId: string | null) => void;

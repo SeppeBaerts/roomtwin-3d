@@ -1,7 +1,11 @@
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DatasetInfo, ReconstructionResult } from '../types/contracts';
+
+const mockCaptureSnapshotDataUrl = vi.fn(() => 'data:image/png;base64,iVBORw0KGgo=');
+const mockSetFovDeg = vi.fn();
+const mockSetGyroEnabled = vi.fn();
 
 // Mock RoomSceneManager cleanly so jsdom tests run without a GPU/WebGL2 context
 vi.mock('../viewer/RoomSceneManager', () => ({
@@ -12,6 +16,9 @@ vi.mock('../viewer/RoomSceneManager', () => ({
     setRenderMode = vi.fn();
     setLighting = vi.fn();
     setExposure = vi.fn();
+    setFovDeg = mockSetFovDeg;
+    setGyroEnabled = mockSetGyroEnabled;
+    captureSnapshotDataUrl = mockCaptureSnapshotDataUrl;
     setCeilingCutaway = vi.fn();
     setShowWallLabels = vi.fn();
     setUnitSystem = vi.fn();
@@ -33,6 +40,7 @@ vi.mock('../viewer/RoomSceneManager', () => ({
 
 import { App } from '../App';
 import { ArHandoffDialog, isLoopbackUrl } from '../components/ArHandoffDialog';
+import { ViewportOverlays } from '../components/ViewportOverlays';
 
 const MOCK_DATASETS: DatasetInfo[] = [
   {
@@ -93,6 +101,26 @@ const MOCK_DATASETS: DatasetInfo[] = [
       opening_count: 2,
       furniture_count: 4,
       bounding_box_m: { width_x: 4.8, height_y: 2.65, depth_z: 3.9 },
+    },
+  },
+  {
+    dataset_id: 'corner_sunlit_studio',
+    name: 'Corner Sunlit Studio',
+    description: 'Sunlit corner studio with two adjacent windows and oak desk.',
+    layout_type: 'rectangular',
+    frame_count: 12,
+    supported_modes: ['lidar_rgbd', 'rgb_only'],
+    thumbnail_url: '/api/datasets/corner_sunlit_studio/frames/frame_000',
+    preview_frames: [{ frame_id: 'frame_000', url: '/api/datasets/corner_sunlit_studio/frames/frame_000' }],
+    ground_truth: {
+      floor_area_m2: 22.55,
+      perimeter_m: 19.2,
+      ceiling_height_m: 2.9,
+      volume_m3: 65.4,
+      wall_count: 4,
+      opening_count: 3,
+      furniture_count: 4,
+      bounding_box_m: { width_x: 5.5, height_y: 2.9, depth_z: 4.1 },
     },
   },
 ];
@@ -638,5 +666,116 @@ describe('RoomTwin 3D Studio App', () => {
       />,
     );
     expect(screen.queryByText(/Localhost URL detected/i)).not.toBeInTheDocument();
+  });
+
+  it('renders all 4 datasets including Corner Sunlit Studio and shows Recent Reconstructions switcher', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes('/api/datasets')) {
+          return Promise.resolve(
+            new Response(JSON.stringify({ datasets: MOCK_DATASETS }), { status: 200 }),
+          );
+        }
+        if (url.includes('/api/sessions/from-dataset/')) {
+          return Promise.resolve(
+            new Response(JSON.stringify(COMPLETED_SESSION), { status: 202 }),
+          );
+        }
+        if (url.includes('/api/sessions?')) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                sessions: [
+                  {
+                    session_id: 'ses_living_01',
+                    name: 'Modern Living Room (LiDAR)',
+                    dataset_id: 'modern_living_room',
+                    sensor_mode: 'lidar_rgbd',
+                    status: 'completed',
+                    current_stage: 'completed',
+                    progress_pct: 100,
+                    scale_calibrated: true,
+                    frame_count: 12,
+                    created_at: '2026-12-28T00:00:00Z',
+                    updated_at: '2026-12-28T00:00:00Z',
+                  },
+                ],
+              }),
+              { status: 200 },
+            ),
+          );
+        }
+        return Promise.resolve(new Response(JSON.stringify(COMPLETED_SESSION), { status: 200 }));
+      }),
+    );
+
+    const user = userEvent.setup();
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByText('Corner Sunlit Studio')).toBeInTheDocument();
+    });
+    expect(screen.getByText('22.55 m²')).toBeInTheDocument();
+    expect(screen.getAllByRole('option')).toHaveLength(4);
+
+    await user.click(screen.getByRole('button', { name: 'Reconstruct 3D Room' }));
+    await waitFor(() => {
+      expect(screen.getByText('Recent Reconstructions')).toBeInTheDocument();
+    });
+    expect(screen.getByRole('heading', { name: 'Corner Sunlit Studio' })).toBeInTheDocument();
+  });
+
+  it('wires Save Photo snapshot capture, Lens FOV slider, and Walkthrough Gyro calm notice', async () => {
+    mockCaptureSnapshotDataUrl.mockClear();
+    mockSetFovDeg.mockClear();
+
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+    const user = userEvent.setup();
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByText('Modern Living Room')).toBeInTheDocument();
+    });
+    await user.click(screen.getByRole('button', { name: 'Reconstruct 3D Room' }));
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Save Photo' })).toBeInTheDocument();
+    });
+
+    await user.click(screen.getByRole('button', { name: 'Save Photo' }));
+    expect(mockCaptureSnapshotDataUrl).toHaveBeenCalledTimes(1);
+    expect(clickSpy).toHaveBeenCalled();
+
+    await user.click(screen.getAllByRole('tab', { name: 'Walkthrough' })[0]);
+    await user.click(screen.getByRole('tab', { name: 'Lighting' }));
+
+    const fovSlider = screen.getByRole('slider', { name: 'Lens FOV' });
+    fireEvent.change(fovSlider, { target: { value: '72' } });
+    expect(mockSetFovDeg).toHaveBeenLastCalledWith(72);
+
+    expect(screen.getByRole('button', { name: 'Gyro' })).toBeInTheDocument();
+    expect(
+      screen.getByText('Motion sensor unavailable on this device. Drag to look around.'),
+    ).toBeInTheDocument();
+
+    clickSpy.mockRestore();
+  });
+
+  it('renders Precision Target Loupe badge with snapped target and live preview distance', () => {
+    render(
+      <ViewportOverlays
+        labels={[]}
+        touchReticle={{
+          x: 195,
+          y: 340,
+          snapped: true,
+          targetLabel: 'Wall Corner',
+          distanceText: '2.45 m',
+        }}
+      />,
+    );
+    const loupe = screen.getByTestId('measure-precision-loupe');
+    expect(loupe).toHaveClass('is-snapped');
+    expect(within(loupe).getByText('Wall Corner')).toBeInTheDocument();
+    expect(within(loupe).getByText('2.45 m')).toBeInTheDocument();
   });
 });

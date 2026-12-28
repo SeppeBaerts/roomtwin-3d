@@ -17,6 +17,7 @@ import type {
   ViewerDebugState,
 } from '../types/contracts';
 import {
+  clampArchitecturalFov,
   clampPointInsidePolygonXZ,
   clampProjectedLabel,
   computeContainedVerticalFovDeg,
@@ -24,8 +25,12 @@ import {
   computeHeroFpvViewpoints,
   computeMatchedVerticalFovDeg,
   extractSnapCandidates,
+  extractWallIdFromAttachment,
+  formatMeasureTargetBadge,
   getDefaultPhotoFitMode,
+  getInteriorLampMoodPreset,
   getWindowSkyPreset,
+  isCeilingCutawayFixture,
   isPointInPolygonXZ,
   isWallCutawayFacing,
   kelvinToHexColor,
@@ -43,7 +48,7 @@ const FPV_FOV_DEG = 60;
 const FPV_MOVE_SPEED = 2.6;
 const FPV_WALL_MARGIN_M = 0.28;
 const DEFAULT_EXPOSURE = 1.08;
-const TOUCH_MEASURE_OFFSET_Y = 44;
+const TOUCH_MEASURE_OFFSET_Y = 72;
 
 const DEPTH_VERTEX_SHADER = /* glsl */ `
   varying float vViewDepth;
@@ -84,11 +89,19 @@ const DEPTH_FRAGMENT_SHADER = /* glsl */ `
   }
 `;
 
+export interface TouchReticlePayload {
+  x: number;
+  y: number;
+  snapped: boolean;
+  targetLabel: string;
+  distanceText?: string | null;
+}
+
 export interface RoomSceneCallbacks {
   onEntitySelect?: (nodeName: string | null) => void;
   onMeasurePick?: (pointA: Vec3, pointB: Vec3) => void;
   onPendingPointChange?: (pointA: Vec3 | null) => void;
-  onTouchReticleChange?: (reticle: { x: number; y: number; snapped: boolean } | null) => void;
+  onTouchReticleChange?: (reticle: TouchReticlePayload | null) => void;
   onProjectedLabelsChange?: (labels: ProjectedLabel[]) => void;
   onTourStateChange?: (active: boolean) => void;
   onLoadStateChange?: (state: {
@@ -154,6 +167,10 @@ export class RoomSceneManager {
   private wallAttachments = new Map<string, THREE.Object3D[]>();
   private wireframeWallIdMap = new Map<THREE.Object3D, string>();
   private windowSkyMaterials: THREE.MeshStandardMaterial[] = [];
+  private lampBulbMaterials: THREE.MeshStandardMaterial[] = [];
+  private lampFixturePositions: Vec3[] = [];
+  private lampBulbIntensity = 0.15;
+  private lampPointLightCount = 0;
   private floorMeshes: THREE.Mesh[] = [];
   private roomMeshes: THREE.Mesh[] = [];
   private originalMaterials = new Map<THREE.Mesh, OriginalMaterialRecord>();
@@ -167,6 +184,7 @@ export class RoomSceneManager {
   private renderMode: RenderMode = 'pbr';
   private lighting: LightingAtmosphere = 'daylight';
   private exposure = DEFAULT_EXPOSURE;
+  private fovDeg = FPV_FOV_DEG;
   private ceilingCutaway = true;
   private ceilingHidden = false;
   private showWallLabels = true;
@@ -176,6 +194,16 @@ export class RoomSceneManager {
       ? getDefaultPhotoFitMode(window.innerWidth, window.innerHeight)
       : 'cover';
   private activeTouchMeasurePointerId: number | null = null;
+  private lastTouchReticleVisible = false;
+
+  // Phone gyroscope / magic-window look state
+  private gyroEnabled = false;
+  private gyroBaseline: { alpha: number; beta: number; gamma: number } | null = null;
+  private gyroBaseYaw = 0;
+  private gyroBasePitch = 0;
+  private gyroDeltaYaw = 0;
+  private gyroDeltaPitch = 0;
+  private gyroHandlerAttached = false;
 
   private sessionId: string | null = null;
   private plyUrl: string | null = null;
@@ -754,8 +782,23 @@ export class RoomSceneManager {
     interiorFill.position.set(bounds.centerX, Math.max(1.5, ceilH - 0.35), bounds.centerZ);
     this.lightGroup.add(interiorFill);
 
-    if (preset === 'evening_warm') {
-      // Secondary warm 2600K accent lamps near corners for cozy architectural mood
+    const lampMood = getInteriorLampMoodPreset(preset);
+    this.lampPointLightCount = 0;
+
+    if (lampMood.pointLightIntensity > 0 && this.lampFixturePositions.length > 0) {
+      this.lampFixturePositions.forEach(([lx, ly, lz]) => {
+        const lampLight = new THREE.PointLight(
+          lampMood.pointLightColorHex,
+          lampMood.pointLightIntensity,
+          lampMood.pointLightDistance,
+          lampMood.pointLightDecay,
+        );
+        lampLight.position.set(lx, Math.max(0.45, ly), lz);
+        this.lightGroup.add(lampLight);
+        this.lampPointLightCount += 1;
+      });
+    } else if (preset === 'evening_warm') {
+      // Secondary warm 2600K accent lamps near corners when no GLB fixtures are present
       const accentPositions: Vec3[] = [
         [bounds.minX + 0.85, 1.32, bounds.minZ + 0.85],
         [bounds.maxX - 0.85, 1.32, bounds.maxZ - 0.85],
@@ -768,6 +811,7 @@ export class RoomSceneManager {
     }
 
     this.applyWindowSkyMood();
+    this.applyInteriorLampMood();
   }
 
   private applyWindowSkyMood(): void {
@@ -777,6 +821,17 @@ export class RoomSceneManager {
       mat.emissive.setHex(sky.emissiveHex);
       mat.emissiveIntensity = sky.emissiveIntensity;
       mat.color.setHex(sky.colorHex);
+      mat.needsUpdate = true;
+    });
+  }
+
+  private applyInteriorLampMood(): void {
+    const mood = getInteriorLampMoodPreset(this.lighting);
+    this.lampBulbIntensity = mood.emissiveIntensity;
+    if (this.lampBulbMaterials.length === 0) return;
+    this.lampBulbMaterials.forEach((mat) => {
+      mat.emissive.setHex(mood.emissiveHex);
+      mat.emissiveIntensity = mood.emissiveIntensity;
       mat.needsUpdate = true;
     });
   }
@@ -885,6 +940,9 @@ export class RoomSceneManager {
     this.wallAttachments.clear();
     this.wireframeWallIdMap.clear();
     this.windowSkyMaterials = [];
+    this.lampBulbMaterials = [];
+    this.lampFixturePositions = [];
+    this.lampPointLightCount = 0;
     this.floorMeshes = [];
     this.roomMeshes = [];
     this.clearGroup(this.snapDotsGroup);
@@ -909,6 +967,7 @@ export class RoomSceneManager {
 
       this.stageGroup.visible = false;
       this.roomGroup.add(gltf.scene);
+      gltf.scene.updateMatrixWorld(true);
 
       const maxAniso = this.renderer?.capabilities.getMaxAnisotropy() ?? 8;
       let meshCount = 0;
@@ -921,30 +980,34 @@ export class RoomSceneManager {
         openingToWallId.set(op.mesh_node_name, op.wall_id);
       });
 
-      // Index semantic nodes per CONTRACTS.md Section 3.2 and bind trims/openings to parent walls
+      const fixtureCandidateNodes: THREE.Object3D[] = [];
+      const bulbPositions: Vec3[] = [];
+      const tmpBox = new THREE.Box3();
+      const tmpCenter = new THREE.Vector3();
+
+      // Index semantic nodes per CONTRACTS.md Section 3.2 and bind trims/curtains/openings to parent walls
       gltf.scene.traverse((obj) => {
         const name = obj.name || '';
         if (!name) return;
         this.semanticNodes.set(name, obj);
-        if (name === 'ceiling' || name.startsWith('ceiling_')) {
+        if (isCeilingCutawayFixture(name)) {
           this.ceilingNodes.push(obj);
+          if (name.startsWith('fixture_pendant_')) {
+            fixtureCandidateNodes.push(obj);
+          }
+        } else if (name.startsWith('fixture_lamp_')) {
+          fixtureCandidateNodes.push(obj);
         } else if (name.startsWith('wall_')) {
           this.wallNodes.push(obj);
           this.wallNodeById.set(name, obj);
         } else {
-          const capMatch = name.match(/^trim_wall_cap_(\d+)$/);
-          if (capMatch) {
-            attachToWall(`wall_${capMatch[1]}`, obj);
-          } else {
-            const baseMatch = name.match(/^trim_baseboard_(\d+)$/);
-            if (baseMatch) {
-              attachToWall(`wall_${baseMatch[1]}`, obj);
-            } else {
-              const parentWallId = openingToWallId.get(name);
-              if (parentWallId) {
-                attachToWall(parentWallId, obj);
-              }
-            }
+          const parentWallId = extractWallIdFromAttachment(
+            name,
+            obj.userData?.wall_id,
+            openingToWallId,
+          );
+          if (parentWallId) {
+            attachToWall(parentWallId, obj);
           }
         }
       });
@@ -960,6 +1023,7 @@ export class RoomSceneManager {
         const isFloor = semanticName === 'floor' || semanticName.startsWith('floor_');
         const isWindow = semanticName.startsWith('window_');
         const isFurniture = semanticName.startsWith('furniture_');
+        const isFixture = semanticName.startsWith('fixture_');
         const meshNameLower = (obj.name || '').toLowerCase();
 
         if (isFloor) {
@@ -977,10 +1041,8 @@ export class RoomSceneManager {
           triangleCount += Math.round(posAttr.count / 3);
         }
 
-        const castShadow = !isWindow && !isFloor;
-        const receiveShadow = !isWindow;
-        obj.castShadow = castShadow;
-        obj.receiveShadow = receiveShadow;
+        let isLampBulbMesh =
+          meshNameLower.includes('interior_lamp_bulb') || meshNameLower.includes('lamp_bulb');
 
         // Ensure aoMap receives uv1 if glTF packed single uv channel
         if (
@@ -1009,18 +1071,31 @@ export class RoomSceneManager {
             });
 
             const matNameLower = (mat.name || '').toLowerCase();
+            const isLampBulb =
+              matNameLower.includes('interior_lamp_bulb') ||
+              meshNameLower.includes('interior_lamp_bulb') ||
+              meshNameLower.includes('lamp_bulb');
             const isGlass =
               isWindow &&
               (matNameLower.includes('glass') || (mat.transparent && mat.opacity < 0.9));
             const isSky =
-              matNameLower.includes('window_sky') ||
-              matNameLower.includes('sky_daylight') ||
-              meshNameLower.includes('window_sky') ||
-              (isWindow &&
-                !isGlass &&
-                mat.emissive.r + mat.emissive.g + mat.emissive.b > 0.05);
+              !isLampBulb &&
+              (matNameLower.includes('window_sky') ||
+                matNameLower.includes('sky_daylight') ||
+                meshNameLower.includes('window_sky') ||
+                (isWindow &&
+                  !isGlass &&
+                  mat.emissive.r + mat.emissive.g + mat.emissive.b > 0.05));
 
-            if (isSky) {
+            if (isLampBulb) {
+              isLampBulbMesh = true;
+              mat.roughness = 0.28;
+              mat.metalness = 0.0;
+              mat.envMapIntensity = 0.4;
+              if (!this.lampBulbMaterials.includes(mat)) {
+                this.lampBulbMaterials.push(mat);
+              }
+            } else if (isSky) {
               mat.transparent = false;
               mat.opacity = 1.0;
               mat.depthWrite = true;
@@ -1046,7 +1121,7 @@ export class RoomSceneManager {
               mat.envMapIntensity = 0.22;
             } else if (isFloor) {
               mat.envMapIntensity = 0.58;
-            } else if (isFurniture) {
+            } else if (isFurniture || isFixture) {
               mat.envMapIntensity = 0.64;
             } else {
               mat.envMapIntensity = 0.24;
@@ -1055,6 +1130,19 @@ export class RoomSceneManager {
           }
         });
 
+        const castShadow = !isWindow && !isFloor && !isLampBulbMesh;
+        const receiveShadow = !isWindow && !isLampBulbMesh;
+        obj.castShadow = castShadow;
+        obj.receiveShadow = receiveShadow;
+
+        if (isLampBulbMesh) {
+          tmpBox.setFromObject(obj);
+          if (!tmpBox.isEmpty()) {
+            tmpBox.getCenter(tmpCenter);
+            bulbPositions.push([tmpCenter.x, tmpCenter.y, tmpCenter.z]);
+          }
+        }
+
         this.originalMaterials.set(obj, {
           material: obj.material,
           castShadow,
@@ -1062,7 +1150,30 @@ export class RoomSceneManager {
         });
       });
 
-      this.applyWindowSkyMood();
+      // Deduplicate nearby lamp/bulb positions so each physical fixture spawns one soft warm PointLight
+      const rawLampPositions: Vec3[] =
+        bulbPositions.length > 0
+          ? bulbPositions
+          : fixtureCandidateNodes
+              .map((node) => {
+                tmpBox.setFromObject(node);
+                if (tmpBox.isEmpty()) return null;
+                tmpBox.getCenter(tmpCenter);
+                return [tmpCenter.x, tmpCenter.y, tmpCenter.z] as Vec3;
+              })
+              .filter((p): p is Vec3 => p !== null);
+
+      const dedupedLampPositions: Vec3[] = [];
+      for (const pos of rawLampPositions) {
+        const tooClose = dedupedLampPositions.some(
+          (other) => Math.hypot(pos[0] - other[0], pos[1] - other[1], pos[2] - other[2]) < 0.35,
+        );
+        if (!tooClose) dedupedLampPositions.push(pos);
+      }
+      this.lampFixturePositions = dedupedLampPositions;
+
+      // Rebuild lighting now that GLB lamp fixture positions and bulb materials are indexed
+      this.rebuildLighting();
 
       this.meshCount = meshCount;
       this.vertexCount = vertexCount;
@@ -1121,6 +1232,9 @@ export class RoomSceneManager {
     this.wallAttachments.clear();
     this.wireframeWallIdMap.clear();
     this.windowSkyMaterials = [];
+    this.lampBulbMaterials = [];
+    this.lampFixturePositions = [];
+    this.lampPointLightCount = 0;
     this.floorMeshes = [];
     this.roomMeshes = [];
 
@@ -1142,6 +1256,7 @@ export class RoomSceneManager {
         n.startsWith('window_') ||
         n.startsWith('door_') ||
         n.startsWith('furniture_') ||
+        n.startsWith('fixture_') ||
         n.startsWith('trim_')
       ) {
         return n;
@@ -1164,7 +1279,7 @@ export class RoomSceneManager {
       const sem = String(mesh.userData.semanticName || '');
       const edges = new THREE.EdgesGeometry(mesh.geometry, 24);
       const lineMat = new THREE.LineBasicMaterial({
-        color: sem.startsWith('furniture_') ? '#e6a84c' : '#cbd5e1',
+        color: sem.startsWith('furniture_') || sem.startsWith('fixture_') ? '#e6a84c' : '#cbd5e1',
         transparent: true,
         opacity: 0.72,
       });
@@ -1176,14 +1291,13 @@ export class RoomSceneManager {
       if (sem.startsWith('wall_')) {
         this.wireframeWallIdMap.set(lines, sem);
       } else {
-        const capMatch = sem.match(/^trim_(?:wall_cap|baseboard)_(\d+)$/);
-        if (capMatch) {
-          this.wireframeWallIdMap.set(lines, `wall_${capMatch[1]}`);
-        } else {
-          const parentWallId = openingToWallId.get(sem);
-          if (parentWallId) {
-            this.wireframeWallIdMap.set(lines, parentWallId);
-          }
+        const ownerWall = extractWallIdFromAttachment(
+          sem,
+          mesh.userData?.wall_id ?? mesh.parent?.userData?.wall_id,
+          openingToWallId,
+        );
+        if (ownerWall) {
+          this.wireframeWallIdMap.set(lines, ownerWall);
         }
       }
 
@@ -1329,6 +1443,76 @@ export class RoomSceneManager {
     }
   }
 
+  public setFovDeg(fovDeg: number): void {
+    const clamped = clampArchitecturalFov(fovDeg);
+    this.fovDeg = clamped;
+    if (this.cameraMode === 'fpv' || this.cameraMode === 'dollhouse') {
+      this.perspectiveCamera.fov = clamped;
+      this.perspectiveCamera.updateProjectionMatrix();
+    }
+  }
+
+  public captureSnapshotDataUrl(): string | null {
+    if (!this.renderer || this.disposed) return null;
+    try {
+      const prevReticle = this.reticleGroup.visible;
+      this.reticleGroup.visible = false;
+      this.renderer.render(this.scene, this.activeCamera);
+      const dataUrl = this.renderer.domElement.toDataURL('image/png');
+      this.reticleGroup.visible = prevReticle;
+      return dataUrl && dataUrl.startsWith('data:image/png') ? dataUrl : null;
+    } catch {
+      return null;
+    }
+  }
+
+  public setGyroEnabled(enabled: boolean): void {
+    this.gyroEnabled = enabled;
+    this.gyroBaseline = null;
+    this.gyroDeltaYaw = 0;
+    this.gyroDeltaPitch = 0;
+    this.gyroBaseYaw = this.fpvTargetYaw;
+    this.gyroBasePitch = this.fpvTargetPitch;
+
+    if (typeof window === 'undefined') return;
+    if (enabled && !this.gyroHandlerAttached) {
+      window.addEventListener('deviceorientation', this.onDeviceOrientation, true);
+      this.gyroHandlerAttached = true;
+    } else if (!enabled && this.gyroHandlerAttached) {
+      window.removeEventListener('deviceorientation', this.onDeviceOrientation, true);
+      this.gyroHandlerAttached = false;
+    }
+  }
+
+  private onDeviceOrientation = (e: DeviceOrientationEvent): void => {
+    if (!this.gyroEnabled || this.cameraMode !== 'fpv' || this.tourActive) return;
+    if (e.alpha === null || e.beta === null || e.gamma === null) return;
+
+    if (!this.gyroBaseline) {
+      this.gyroBaseline = { alpha: e.alpha, beta: e.beta, gamma: e.gamma };
+      this.gyroBaseYaw = this.fpvTargetYaw;
+      this.gyroBasePitch = this.fpvTargetPitch;
+      this.gyroDeltaYaw = 0;
+      this.gyroDeltaPitch = 0;
+      return;
+    }
+
+    // Wrap shortest yaw delta across 0/360 degree boundary
+    const rawYawDelta = ((e.alpha - this.gyroBaseline.alpha + 540) % 360) - 180;
+    const rawPitchDelta = e.beta - this.gyroBaseline.beta;
+
+    // Smooth low-pass filter so handheld jitter never shakes the architectural view
+    const smooth = 0.18;
+    this.gyroDeltaYaw += (rawYawDelta - this.gyroDeltaYaw) * smooth;
+    this.gyroDeltaPitch += (rawPitchDelta - this.gyroDeltaPitch) * smooth;
+
+    this.fpvTargetYaw = this.gyroBaseYaw + THREE.MathUtils.degToRad(this.gyroDeltaYaw);
+    this.fpvTargetPitch = Math.max(
+      -1.25,
+      Math.min(1.25, this.gyroBasePitch + THREE.MathUtils.degToRad(this.gyroDeltaPitch * 0.85)),
+    );
+  };
+
   public setCeilingCutaway(enabled: boolean): void {
     this.ceilingCutaway = enabled;
     this.updateCeilingVisibility();
@@ -1348,6 +1532,7 @@ export class RoomSceneManager {
       this.pendingPointA = null;
       this.hoverPoint = null;
       this.activeTouchMeasurePointerId = null;
+      this.lastTouchReticleVisible = false;
       this.reticleGroup.visible = false;
       this.callbacks.onPendingPointChange?.(null);
       this.callbacks.onTouchReticleChange?.(null);
@@ -1580,10 +1765,10 @@ export class RoomSceneManager {
 
       const forwardLook = targetPos.clone().add(this.getFpvForward());
       if (animate) {
-        this.startCameraAnim(targetPos, forwardLook, FPV_FOV_DEG, 440);
+        this.startCameraAnim(targetPos, forwardLook, this.fovDeg, 440);
       } else {
         this.perspectiveCamera.position.copy(targetPos);
-        this.perspectiveCamera.fov = FPV_FOV_DEG;
+        this.perspectiveCamera.fov = this.fovDeg;
         this.perspectiveCamera.updateProjectionMatrix();
         this.perspectiveCamera.lookAt(forwardLook);
       }
@@ -1699,7 +1884,7 @@ export class RoomSceneManager {
     this.fpvTargetPos.set(clamped[0], EYE_HEIGHT_M, clamped[1]);
     const forward = this.getFpvForward();
     const target = this.fpvTargetPos.clone().addScaledVector(forward, 2.5);
-    this.startCameraAnim(this.fpvTargetPos, target, FPV_FOV_DEG, 340);
+    this.startCameraAnim(this.fpvTargetPos, target, this.fovDeg, 340);
   }
 
   public stepMove(forwardAmount: number, rightAmount: number): void {
@@ -1831,7 +2016,7 @@ export class RoomSceneManager {
 
     this.wireframeOverlayGroup.children.forEach((child) => {
       const sem = String(child.userData.semanticName || '');
-      if (sem === 'ceiling' || sem.startsWith('ceiling_')) {
+      if (isCeilingCutawayFixture(sem)) {
         child.visible = !shouldHide;
         return;
       }
@@ -2053,9 +2238,14 @@ export class RoomSceneManager {
       }
     });
 
-    if (this.measureActive && this.hoverPoint) {
+    if (this.measureActive && this.hoverPoint && !this.lastTouchReticleVisible) {
       const proj = this.projectPointToScreen(this.hoverPoint);
       if (proj.visible) {
+        const targetBadge = formatMeasureTargetBadge(
+          this.hoverSnapped,
+          this.hoverSnapLabel,
+          this.snapCandidates,
+        );
         const clamped = clampProjectedLabel(proj.x + 14, proj.y - 18, vpWidth, vpHeight, padX, padY);
         if (this.pendingPointA) {
           const d = Math.hypot(
@@ -2066,7 +2256,7 @@ export class RoomSceneManager {
           labels.push({
             id: 'lbl_pending',
             text: formatLength(d, this.unitSystem),
-            subtext: this.hoverSnapped && this.hoverSnapLabel ? `Snap: ${this.hoverSnapLabel}` : 'Tap Point B',
+            subtext: targetBadge,
             x: clamped.x,
             y: clamped.y,
             visible: true,
@@ -2076,8 +2266,7 @@ export class RoomSceneManager {
         } else if (this.hoverSnapped) {
           labels.push({
             id: 'lbl_snap_hint',
-            text: 'Corner Snap',
-            subtext: this.hoverSnapLabel ?? undefined,
+            text: targetBadge,
             x: clamped.x,
             y: clamped.y,
             visible: true,
@@ -2098,18 +2287,42 @@ export class RoomSceneManager {
     return { x: e.clientX, y: e.clientY };
   }
 
-  private emitTouchReticle(e: PointerEvent, effX: number, effY: number): void {
-    if (!this.callbacks.onTouchReticleChange) return;
-    if (!this.measureActive || e.pointerType !== 'touch' || !this.isPointerDown) {
-      this.callbacks.onTouchReticleChange(null);
-      return;
-    }
+  private buildReticlePayload(effX: number, effY: number): TouchReticlePayload {
     const rect = this.container.getBoundingClientRect();
-    this.callbacks.onTouchReticleChange({
+    const targetLabel = formatMeasureTargetBadge(
+      this.hoverSnapped,
+      this.hoverSnapLabel,
+      this.snapCandidates,
+    );
+    let distanceText: string | null = null;
+    if (this.pendingPointA && this.hoverPoint) {
+      const d = Math.hypot(
+        this.hoverPoint[0] - this.pendingPointA[0],
+        this.hoverPoint[1] - this.pendingPointA[1],
+        this.hoverPoint[2] - this.pendingPointA[2],
+      );
+      distanceText = formatLength(d, this.unitSystem);
+    }
+    return {
       x: effX - rect.left,
       y: effY - rect.top,
       snapped: this.hoverSnapped,
-    });
+      targetLabel,
+      distanceText,
+    };
+  }
+
+  private emitTouchReticle(e: PointerEvent, effX: number, effY: number): void {
+    if (!this.callbacks.onTouchReticleChange) return;
+    const isTouchDrag = e.pointerType === 'touch' && this.isPointerDown;
+    const isMouseHover = e.pointerType !== 'touch' && Boolean(this.hoverPoint);
+    if (!this.measureActive || (!isTouchDrag && !isMouseHover)) {
+      this.lastTouchReticleVisible = false;
+      this.callbacks.onTouchReticleChange(null);
+      return;
+    }
+    this.lastTouchReticleVisible = true;
+    this.callbacks.onTouchReticleChange(this.buildReticlePayload(effX, effY));
   }
 
   private onPointerDown = (e: PointerEvent): void => {
@@ -2130,12 +2343,14 @@ export class RoomSceneManager {
     if (e.target === this.renderer?.domElement || isTouchMeasureDrag) {
       const eff = this.getEffectiveMeasureCoords(e);
       this.updateHoverMeasure(eff.x, eff.y);
-      if (isTouchMeasureDrag) {
+      if (isTouchMeasureDrag || (this.measureActive && e.pointerType !== 'touch')) {
         this.emitTouchReticle(e, eff.x, eff.y);
       }
     } else if (this.measureActive) {
       this.reticleGroup.visible = false;
       this.hoverPoint = null;
+      this.lastTouchReticleVisible = false;
+      this.callbacks.onTouchReticleChange?.(null);
     }
     if (!this.isPointerDown) return;
 
@@ -2154,6 +2369,9 @@ export class RoomSceneManager {
       this.cameraAnim = null;
       this.fpvTargetYaw -= dx * 0.0045;
       this.fpvTargetPitch = Math.max(-1.38, Math.min(1.38, this.fpvTargetPitch - dy * 0.0042));
+      if (this.gyroEnabled) {
+        this.gyroBaseline = null;
+      }
     }
   };
 
@@ -2164,6 +2382,7 @@ export class RoomSceneManager {
       const eff = this.getEffectiveMeasureCoords(e);
       this.handleCanvasClick(eff.x, eff.y);
       this.activeTouchMeasurePointerId = null;
+      this.lastTouchReticleVisible = false;
       this.callbacks.onTouchReticleChange?.(null);
       this.isPointerDown = false;
       return;
@@ -2177,6 +2396,7 @@ export class RoomSceneManager {
   private onPointerCancel = (): void => {
     this.isPointerDown = false;
     this.activeTouchMeasurePointerId = null;
+    this.lastTouchReticleVisible = false;
     this.callbacks.onTouchReticleChange?.(null);
   };
 
@@ -2294,7 +2514,7 @@ export class RoomSceneManager {
         );
         this.perspectiveCamera.fov = THREE.MathUtils.lerp(
           this.perspectiveCamera.fov,
-          FPV_FOV_DEG,
+          this.fovDeg,
           Math.min(1, dt * 6),
         );
         this.perspectiveCamera.updateProjectionMatrix();
@@ -2431,6 +2651,9 @@ export class RoomSceneManager {
       plyLoaded: this.plyLoaded,
       webglError: this.webglError,
       tourActive: this.tourActive,
+      gyroActive: this.gyroEnabled,
+      lampBulbIntensity: Number(this.lampBulbIntensity.toFixed(2)),
+      lampPointLightCount: this.lampPointLightCount,
     };
   }
 
@@ -2469,6 +2692,8 @@ export class RoomSceneManager {
       setLighting: (preset) => this.setLighting(preset),
       setExposure: (exposure) => this.setExposure(exposure),
       setCeilingCutaway: (enabled) => this.setCeilingCutaway(enabled),
+      setFovDeg: (fovDeg) => this.setFovDeg(fovDeg),
+      captureSnapshotDataUrl: () => this.captureSnapshotDataUrl(),
       teleportTo: (x, z) => this.teleportTo(x, z),
       focusEntity: (nodeName) => this.selectEntity(nodeName, true),
       setPhotoFrame: (frameId) => this.setPhotoFrame(frameId),
@@ -2481,6 +2706,11 @@ export class RoomSceneManager {
   public dispose(): void {
     this.disposed = true;
     this.tourActive = false;
+    this.gyroEnabled = false;
+    if (this.gyroHandlerAttached && typeof window !== 'undefined') {
+      window.removeEventListener('deviceorientation', this.onDeviceOrientation, true);
+      this.gyroHandlerAttached = false;
+    }
     if (this.rafId !== null) {
       cancelAnimationFrame(this.rafId);
       this.rafId = null;
