@@ -1,0 +1,173 @@
+"""FastAPI contract tests covering REST endpoints, SSE, measure snapping, calibrate-scale, and security."""
+
+from __future__ import annotations
+
+import json
+import time
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+
+from app.main import create_app
+from app.schemas import validate_measurements, validate_reconstruction_result
+
+
+def _wait_for_session(client: TestClient, session_id: str, timeout_s: float = 30.0) -> dict:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        r = client.get(f"/api/sessions/{session_id}")
+        assert r.status_code == 200
+        data = r.json()
+        validate_reconstruction_result(data)
+        if data["status"] in ("completed", "failed"):
+            return data
+        time.sleep(0.15)
+    raise AssertionError(f"Timed out waiting for session {session_id}")
+
+
+def test_health_and_datasets_endpoints(datasets_root: Path, tmp_path: Path) -> None:
+    app = create_app(sessions_root=tmp_path / "sessions", datasets_root=datasets_root, auto_generate_datasets=True)
+    with TestClient(app) as client:
+        rh = client.get("/api/health")
+        assert rh.status_code == 200
+        h = rh.json()
+        assert h["status"] == "ok"
+        assert h["datasets_available"] == 3
+        assert set(h["supported_modes"]) == {"lidar_rgbd", "arcore_depth", "rgb_only"}
+
+        rd = client.get("/api/datasets")
+        assert rd.status_code == 200
+        ds_list = rd.json()["datasets"]
+        assert len(ds_list) == 3
+        ids = {d["dataset_id"] for d in ds_list}
+        assert ids == {"modern_living_room", "l_shaped_kitchen", "master_bedroom"}
+
+        # Frame serving accepts both stem and .jpg
+        rf1 = client.get("/api/datasets/modern_living_room/frames/frame_000")
+        assert rf1.status_code == 200
+        assert rf1.headers["content-type"] == "image/jpeg"
+        rf2 = client.get("/api/datasets/modern_living_room/frames/frame_000.jpg")
+        assert rf2.status_code == 200
+        assert len(rf1.content) == len(rf2.content)
+
+        # Reject path traversal and missing dataset
+        bad_ds = client.get("/api/datasets/unknown_room/frames/frame_000")
+        assert bad_ds.status_code == 404
+        assert "error" in bad_ds.json()
+        bad_frame = client.get("/api/datasets/modern_living_room/frames/..%2Fmanifest.json")
+        assert bad_frame.status_code in (400, 404)
+
+
+def test_from_dataset_artifacts_measure_and_calibrate_scale(datasets_root: Path, tmp_path: Path) -> None:
+    app = create_app(sessions_root=tmp_path / "sessions", datasets_root=datasets_root, auto_generate_datasets=False)
+    with TestClient(app) as client:
+        resp = client.post(
+            "/api/sessions/from-dataset/modern_living_room",
+            json={"mode": "lidar_rgbd", "name": "API Living Room Test"},
+        )
+        assert resp.status_code == 202
+        init = resp.json()
+        validate_reconstruction_result(init)
+        sid = init["session_id"]
+
+        done = _wait_for_session(client, sid)
+        assert done["status"] == "completed", f"Session failed: {done.get('error')}"
+        assert done["progress_pct"] == 100.0
+        assert done["dataset_id"] == "modern_living_room"
+
+        # List sessions
+        ls_resp = client.get("/api/sessions")
+        assert ls_resp.status_code == 200
+        assert any(s["session_id"] == sid for s in ls_resp.json()["sessions"])
+
+        # Artifacts serving
+        for key, expected_mime in [
+            ("glb_url", "model/gltf-binary"),
+            ("usdz_url", "model/vnd.usdz+zip"),
+            ("ply_url", "application/octet-stream"),
+            ("floorplan_svg_url", "image/svg+xml"),
+            ("measurements_json_url", "application/json"),
+        ]:
+            ar = client.get(done["artifacts"][key])
+            assert ar.status_code == 200
+            assert expected_mime in ar.headers["content-type"]
+            assert len(ar.content) > 100
+
+        # Path traversal rejection on artifacts
+        for bad_path in ("../session.json", "..%2Fsession.json", "textures/../../session.json"):
+            tr = client.get(f"/api/sessions/{sid}/artifacts/{bad_path}")
+            assert tr.status_code in (400, 404)
+
+        # SSE events stream terminates cleanly on completed session
+        with client.stream("GET", f"/api/sessions/{sid}/events") as sse:
+            assert sse.status_code == 200
+            body = "".join(sse.iter_text())
+            assert "event: progress" in body
+            assert '"completed"' in body
+
+        # /measure with magnetic corner snapping
+        w0 = done["measurements"]["walls"][0]
+        p_a = [w0["start_xz"][0] + 0.04, 0.03, w0["start_xz"][1] + 0.03]
+        p_b = [w0["end_xz"][0] - 0.04, 0.02, w0["end_xz"][1] - 0.03]
+        mr = client.post(
+            f"/api/sessions/{sid}/measure",
+            json={
+                "point_a": p_a,
+                "point_b": p_b,
+                "snap_to_corners": True,
+                "snap_radius_m": 0.12,
+                "label": "Snapped Wall Span",
+                "persist": True,
+            },
+        )
+        assert mr.status_code == 200
+        ann = mr.json()
+        assert ann["snapped_a"] is True
+        assert ann["snapped_b"] is True
+        assert abs(ann["distance_m"] - w0["length_m"]) < 0.02
+
+        # Persisted annotation returned on subsequent GET
+        after = client.get(f"/api/sessions/{sid}").json()
+        assert len(after["measurements"]["annotations"]) == 1
+        validate_measurements(after["measurements"])
+
+        # /calibrate-scale rescales geometry & increments revision
+        target_len = 6.00
+        cr = client.post(
+            f"/api/sessions/{sid}/calibrate-scale",
+            json={"wall_id": "wall_0", "known_distance_m": target_len},
+        )
+        assert cr.status_code == 200
+        cal = cr.json()
+        validate_reconstruction_result(cal)
+        assert cal["revision"] == 2
+        assert cal["scale_calibrated"] is True
+        assert abs(cal["measurements"]["walls"][0]["length_m"] - target_len) < 0.01
+
+        # Reject invalid calibration inputs
+        bad_cal = client.post(f"/api/sessions/{sid}/calibrate-scale", json={"known_distance_m": 5.0})
+        assert bad_cal.status_code == 400
+
+
+def test_upload_validation_and_multipart_session(datasets_root: Path, tmp_path: Path) -> None:
+    app = create_app(sessions_root=tmp_path / "sessions", datasets_root=datasets_root, auto_generate_datasets=False)
+    ds_dir = datasets_root / "master_bedroom"
+    with TestClient(app) as client:
+        # Reject fewer than 3 frames with standard error envelope
+        f0 = (ds_dir / "frame_000.jpg").read_bytes()
+        r_bad = client.post("/api/sessions", files=[("frames", ("frame_000.jpg", f0, "image/jpeg"))])
+        assert r_bad.status_code == 400
+        assert r_bad.json()["error"]["code"] == "INVALID_CAPTURE_BUNDLE"
+
+        # Accept 4 valid RGB frames
+        files = [
+            ("frames", (f"frame_{i:03d}.jpg", (ds_dir / f"frame_{i:03d}.jpg").read_bytes(), "image/jpeg"))
+            for i in range(4)
+        ]
+        r_ok = client.post("/api/sessions", files=files, data={"name": "Bedroom Upload", "sensor_mode": "rgb_only"})
+        assert r_ok.status_code == 202
+        sid = r_ok.json()["session_id"]
+        done = _wait_for_session(client, sid)
+        assert done["status"] == "completed", f"Upload session failed: {done.get('error')}"
+        assert done["sensor_mode"] == "rgb_only"
+        assert done["scale_calibrated"] is False

@@ -1,0 +1,10 @@
+[project]
+name = "roomtwin-backend"
+version = "1.0.0"
+description = "RoomTwin 3D dual-mode indoor reconstruction engine and API"
+requires-python = ">=3.11"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+addopts = "-ra"
