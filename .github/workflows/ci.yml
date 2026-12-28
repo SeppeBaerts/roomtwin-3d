@@ -1,0 +1,219 @@
+name: RoomTwin 3D CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  contracts-and-hygiene:
+    name: Contracts, Schemas, and No-Emoji Gate
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Validate JSON schemas and enforce zero-emoji policy
+        run: |
+          python3 - <<'PY'
+          import json
+          import pathlib
+          import sys
+
+          root = pathlib.Path(".")
+          schema_files = sorted((root / "contracts").glob("*.schema.json"))
+          if len(schema_files) < 3:
+              print(f"Expected at least 3 schema files, found {len(schema_files)}")
+              sys.exit(1)
+
+          for path in schema_files:
+              data = json.loads(path.read_text(encoding="utf-8"))
+              for key in ("$schema", "$id", "title", "type"):
+                  if key not in data:
+                      print(f"Schema {path} missing required top-level key: {key}")
+                      sys.exit(1)
+              print(f"Validated JSON schema: {path}")
+
+          # Enforce strict no-emoji / no-dingbat policy on tracked text files
+          text_exts = {
+              ".md", ".json", ".yml", ".yaml", ".py", ".ts", ".tsx",
+              ".js", ".jsx", ".css", ".html", ".dart", ".swift", ".kt", ".sh"
+          }
+          skip_dirs = {".git", "node_modules", ".venv", "venv", "dist", "build", ".dart_tool"}
+
+          def is_forbidden_codepoint(cp: int) -> bool:
+              return (
+                  0x1F300 <= cp <= 0x1FAFF
+                  or 0x2600 <= cp <= 0x27BF
+                  or 0x2300 <= cp <= 0x23FF
+                  or 0xFE00 <= cp <= 0xFE0F
+                  or cp == 0x200D
+              )
+
+          violations = []
+          for p in root.rglob("*"):
+              if not p.is_file():
+                  continue
+              if any(part in skip_dirs for part in p.parts):
+                  continue
+              if p.suffix.lower() not in text_exts:
+                  continue
+              try:
+                  content = p.read_text(encoding="utf-8")
+              except UnicodeDecodeError:
+                  continue
+              for lineno, line in enumerate(content.splitlines(), start=1):
+                  for ch in line:
+                      if is_forbidden_codepoint(ord(ch)):
+                          violations.append(f"{p}:{lineno}: forbidden Unicode symbol U+{ord(ch):04X}")
+                          break
+
+          if violations:
+              print("No-emoji policy violations detected:")
+              for v in violations:
+                  print("  " + v)
+              sys.exit(1)
+
+          print("No-emoji policy check passed with zero violations.")
+          PY
+
+  backend:
+    name: Backend Reconstruction Engine (pytest)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check if backend package exists
+        id: check
+        run: |
+          if [ -f backend/requirements.txt ] || [ -f backend/pyproject.toml ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Setup Python 3.12
+        if: steps.check.outputs.exists == 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install backend dependencies
+        if: steps.check.outputs.exists == 'true'
+        working-directory: backend
+        run: |
+          python3 -m pip install --upgrade pip
+          if [ -f requirements.txt ]; then
+            pip install -r requirements.txt
+          elif [ -f pyproject.toml ]; then
+            pip install -e ".[dev]"
+          fi
+
+      - name: Run backend test suite
+        if: steps.check.outputs.exists == 'true'
+        working-directory: backend
+        run: pytest -v
+
+  web:
+    name: Web 3D Walkthrough Studio (Typecheck, Build, Vitest)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check if web package exists
+        id: check
+        run: |
+          if [ -f web/package.json ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Setup Node.js 22
+        if: steps.check.outputs.exists == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install web dependencies
+        if: steps.check.outputs.exists == 'true'
+        working-directory: web
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install
+          fi
+
+      - name: Typecheck web application
+        if: steps.check.outputs.exists == 'true'
+        working-directory: web
+        run: |
+          if npm run | grep -q "typecheck"; then
+            npm run typecheck
+          else
+            npx tsc --noEmit
+          fi
+
+      - name: Build web application
+        if: steps.check.outputs.exists == 'true'
+        working-directory: web
+        run: npm run build
+
+      - name: Run web unit tests
+        if: steps.check.outputs.exists == 'true'
+        working-directory: web
+        env:
+          CI: "true"
+        run: npm test
+
+  mobile:
+    name: Mobile Capture App (Flutter Analyze and Test)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check if mobile package exists
+        id: check
+        run: |
+          if [ -f mobile/pubspec.yaml ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Setup Flutter
+        if: steps.check.outputs.exists == 'true'
+        uses: subosito/flutter-action@v2
+        with:
+          channel: "stable"
+          cache: true
+
+      - name: Install Flutter packages
+        if: steps.check.outputs.exists == 'true'
+        working-directory: mobile
+        run: flutter pub get
+
+      - name: Analyze Flutter code
+        if: steps.check.outputs.exists == 'true'
+        working-directory: mobile
+        run: flutter analyze
+
+      - name: Run Flutter tests
+        if: steps.check.outputs.exists == 'true'
+        working-directory: mobile
+        run: flutter test
