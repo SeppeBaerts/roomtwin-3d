@@ -143,7 +143,7 @@ export function ArHandoffDialog({
 
         {loopback ? (
           <p className="ar-qr-loopback-note">
-            Localhost URL detected -- open via your LAN IP or deployed URL to scan from a phone.
+            Localhost URL detected. Open via your LAN IP or deployed URL to scan from a phone.
           </p>
         ) : null}
 

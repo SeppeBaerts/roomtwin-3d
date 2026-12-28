@@ -560,24 +560,33 @@ def _detect_openings_on_walls(
                 patch = gf[y0 : y1 + 1, x0 : x1 + 1]
                 mean_lum = float(np.mean(0.299 * patch[..., 0] + 0.587 * patch[..., 1] + 0.114 * patch[..., 2]))
                 mean_bmr = float(np.mean(patch[..., 2] - patch[..., 0]))
-                # Reject framed artwork: check thin ring just outside box for dark walnut frame
+                # Reject framed artwork: require dark border on >= 2 sides so a single shadowed windowsill
+                # on a wide daylight window is never mistaken for a dark walnut picture frame.
                 rx0, rx1 = max(0, x0 - 3), min(gw, x1 + 4)
                 ry0, ry1 = max(0, y0 - 3), min(gh, y1 + 4)
-                ring_lum = []
-                if ry0 < y0:
-                    ring_lum.append(lum[ry0:y0, rx0:rx1].ravel())
-                if y1 + 1 < ry1:
-                    ring_lum.append(lum[y1 + 1 : ry1, rx0:rx1].ravel())
-                if rx0 < x0:
-                    ring_lum.append(lum[ry0:ry1, rx0:x0].ravel())
-                if x1 + 1 < rx1:
-                    ring_lum.append(lum[ry0:ry1, x1 + 1 : rx1].ravel())
-                has_dark_frame = False
-                if ring_lum:
-                    ring_arr = np.concatenate(ring_lum)
-                    if ring_arr.size > 0 and float(np.percentile(ring_arr, 25)) < med_lum - dark_frame_delta:
-                        has_dark_frame = True
-                if not has_dark_frame and mean_lum > eff_win_patch_lum and mean_bmr > eff_bmr_mean_min:
+                dark_sides = 0
+                for side_lum in (
+                    lum[ry0:y0, rx0:rx1],
+                    lum[y1 + 1 : ry1, rx0:rx1],
+                    lum[ry0:ry1, rx0:x0],
+                    lum[ry0:ry1, x1 + 1 : rx1],
+                ):
+                    if side_lum.size > 0 and float(np.percentile(side_lum, 25)) < med_lum - dark_frame_delta:
+                        dark_sides += 1
+                has_dark_frame = dark_sides >= 2
+                med_bmr = -med_rmb
+                is_vivid_daylight = (
+                    (not is_dim_wall)
+                    and (not sparse_rgb)
+                    and mean_lum >= max(sky_lum_floor, med_lum - 20.0)
+                    and mean_bmr >= 40.0
+                    and (mean_bmr - med_bmr) >= 25.0
+                )
+                if (
+                    not has_dark_frame
+                    and (mean_lum > eff_win_patch_lum or is_vivid_daylight)
+                    and mean_bmr > eff_bmr_mean_min
+                ):
                     score = area * (1.0 + max(mean_bmr, 0.0) / 35.0)
                     win_candidates.append((score, mean_bmr, wall, x0, x1, y0, y1, res))
 
@@ -640,7 +649,7 @@ def _detect_openings_on_walls(
     win_candidates.sort(key=lambda t: t[0], reverse=True)
     used_win_walls: set[int] = set()
     placed_win_spans: dict[int, list[tuple[float, float]]] = {}
-    max_windows = 1 if sparse_rgb else 2
+    max_windows = 1 if sparse_rgb else 3
     best_win_score = win_candidates[0][0] if win_candidates else 0.0
     w_idx = 0
     for score, mean_bmr, wall, x0, x1, y0, y1, r in win_candidates:

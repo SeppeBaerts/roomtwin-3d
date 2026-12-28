@@ -259,3 +259,74 @@ def test_dim_hallway_opening_detection_and_table_vs_sofa() -> None:
     warm_ops = _detect_openings_on_walls(walls, warm_frames, ceiling_height_m=2.30, is_rgbd=True)
     warm_types = {op.opening_type for op in warm_ops}
     assert warm_types == {"window", "door"}, f"Warm dim hallway missed opening(s): got {warm_types}"
+
+
+def test_multi_window_corner_suite_and_light_portals() -> None:
+    import numpy as np
+
+    from app.pipeline.plane_extraction import _detect_openings_on_walls, build_walls_from_polygon
+    from app.pipeline.texture_pbr import estimate_light_portals
+    from app.pipeline.types import CameraIntrinsics, LoadedFrame
+
+    # 5.50 x 4.10 x 2.90 m sunlit corner suite:
+    # - wall_0 (z = -2.05): entry door + framed blue artwork (must NOT be detected as window)
+    # - wall_1 (x = +2.75): wide daylight window #1 with dark shadowed windowsill
+    # - wall_2 (z = +2.05): wide daylight window #2 with dark shadowed windowsill (Dataset G regression)
+    poly = [(-2.75, -2.05), (2.75, -2.05), (2.75, 2.05), (-2.75, 2.05)]
+    ceil_h = 2.90
+    walls = build_walls_from_polygon(poly, ceil_h)
+    w_img, h_img = 360, 270
+    fx = fy = 220.0
+    intr = CameraIntrinsics(width=w_img, height=h_img, fx=fx, fy=fy, cx=w_img * 0.5, cy=h_img * 0.5)
+
+    def _make_pose(eye: tuple[float, float, float], target: tuple[float, float, float]) -> np.ndarray:
+        e = np.asarray(eye, dtype=np.float64)
+        t = np.asarray(target, dtype=np.float64)
+        fwd = t - e
+        fwd /= np.linalg.norm(fwd)
+        right = np.cross(fwd, np.array([0.0, 1.0, 0.0]))
+        right /= np.linalg.norm(right)
+        up = np.cross(right, fwd)
+        c2w = np.eye(4, dtype=np.float64)
+        c2w[0:3, 0] = right
+        c2w[0:3, 1] = up
+        c2w[0:3, 2] = -fwd
+        c2w[0:3, 3] = e
+        return c2w
+
+    # Wall 0: bright plaster, dark walnut door on left, framed blue artwork on right (all 4 sides dark)
+    img_w0 = np.full((h_img, w_img, 3), [210, 206, 198], dtype=np.uint8)
+    img_w0[76:265, 65:132] = [110, 74, 46]  # wood door reaching floor
+    img_w0[82:150, 210:290] = [56, 44, 34]  # dark walnut frame
+    img_w0[90:142, 218:282] = [132, 162, 196]  # cool blue sky painting inside frame
+
+    # Wall 1: warm interior plaster + wide daylight window with single dark shadowed windowsill underneath
+    img_w1 = np.full((h_img, w_img, 3), [178, 174, 166], dtype=np.uint8)
+    img_w1[68:178, 92:268] = [142, 174, 214]  # cool daylight sky
+    img_w1[178:192, 90:270] = [94, 92, 88]  # single dark shadowed sill
+
+    # Wall 2: bright sunlit cool-bounced plaster (med_lum slightly above blue sky luminance,
+    # matching Dataset G) + wider adjacent daylight window with single dark shadowed windowsill
+    img_w2 = np.full((h_img, w_img, 3), [177, 185, 196], dtype=np.uint8)
+    img_w2[68:178, 72:288] = [146, 178, 203]  # cool daylight sky (mean_lum ~171.5 < med_lum+5)
+    img_w2[178:194, 70:290] = [94, 92, 88]  # single dark shadowed sill
+
+    frames = [
+        LoadedFrame("f_w0", img_w0, intr, _make_pose((0.0, 1.45, 0.85), (0.0, 1.45, -2.05))),
+        LoadedFrame("f_w1", img_w1, intr, _make_pose((-0.25, 1.45, 0.0), (2.75, 1.45, 0.0))),
+        LoadedFrame("f_w2", img_w2, intr, _make_pose((0.0, 1.45, -0.85), (0.0, 1.45, 2.05))),
+    ]
+
+    ops = _detect_openings_on_walls(walls, frames, ceiling_height_m=ceil_h, is_rgbd=True)
+    portals = estimate_light_portals(ops, ceil_h)
+    windows = [op for op in ops if op.opening_type == "window"]
+    doors = [op for op in ops if op.opening_type == "door"]
+
+    assert len(windows) == 2, f"Expected both adjacent windows, got {[(w.wall_id, w.width_m) for w in windows]}"
+    assert {w.wall_id for w in windows} == {"wall_1", "wall_2"}, (
+        f"Expected windows on wall_1 and wall_2 (and NOT framed art on wall_0), got {[w.wall_id for w in windows]}"
+    )
+    assert len(doors) == 1 and doors[0].wall_id == "wall_0", (
+        f"Expected 1 door on wall_0, got {[(d.wall_id, d.width_m) for d in doors]}"
+    )
+    assert len(portals) >= 2, f"Expected >= 2 matching light portals, got {len(portals)}"
