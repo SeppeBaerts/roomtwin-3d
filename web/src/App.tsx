@@ -37,6 +37,7 @@ import type {
 import {
   computeLocalMeasurement,
   computeNearestClearance,
+  computeSnapshotFilename,
   extractSnapCandidates,
   getDefaultPhotoFitMode,
   polygonBoundsXZ,
@@ -76,6 +77,11 @@ export function App() {
   const [renderMode, setRenderMode] = useState<RenderMode>('pbr');
   const [lighting, setLighting] = useState<LightingAtmosphere>('daylight');
   const [exposure, setExposure] = useState(1.08);
+  const [fovDeg, setFovDeg] = useState(60);
+  const [gyroEnabled, setGyroEnabled] = useState(false);
+  const [gyroNotice, setGyroNotice] = useState<string | null>(null);
+  const gyroSupported =
+    typeof window !== 'undefined' && 'DeviceOrientationEvent' in window;
   const [ceilingCutaway, setCeilingCutaway] = useState(true);
   const [showWallLabels, setShowWallLabels] = useState(true);
   const [unitSystem, setUnitSystem] = useState<UnitSystem>('metric');
@@ -238,6 +244,7 @@ export function App() {
     manager.setRenderMode(renderMode);
     manager.setLighting(lighting);
     manager.setExposure(exposure);
+    manager.setFovDeg?.(fovDeg);
     manager.setCeilingCutaway(ceilingCutaway);
     manager.setShowWallLabels(showWallLabels);
     manager.setUnitSystem(unitSystem);
@@ -271,11 +278,14 @@ export function App() {
 
   useEffect(() => {
     viewerRef.current?.setCameraMode(cameraMode);
+    if (cameraMode !== 'fpv' && gyroEnabled) {
+      setGyroEnabled(false);
+    }
     if (cameraMode === 'topdown' && window.__ROOMTWIN_VIEWER__) {
       const state = window.__ROOMTWIN_VIEWER__.getState();
       setCameraXZ([state.cameraPosition[0], state.cameraPosition[2]]);
     }
-  }, [cameraMode]);
+  }, [cameraMode, gyroEnabled]);
 
   useEffect(() => {
     viewerRef.current?.setRenderMode(renderMode);
@@ -288,6 +298,14 @@ export function App() {
   useEffect(() => {
     viewerRef.current?.setExposure(exposure);
   }, [exposure]);
+
+  useEffect(() => {
+    viewerRef.current?.setFovDeg?.(fovDeg);
+  }, [fovDeg]);
+
+  useEffect(() => {
+    viewerRef.current?.setGyroEnabled?.(gyroEnabled);
+  }, [gyroEnabled]);
 
   useEffect(() => {
     viewerRef.current?.setCeilingCutaway(ceilingCutaway);
@@ -580,6 +598,55 @@ export function App() {
     });
   }, []);
 
+  const handleToggleGyro = useCallback(async () => {
+    if (gyroEnabled) {
+      setGyroEnabled(false);
+      setGyroNotice(null);
+      return;
+    }
+    if (!gyroSupported) {
+      setGyroNotice('Motion sensor unavailable on this device. Drag to look around.');
+      return;
+    }
+    try {
+      const evtCtor = DeviceOrientationEvent as unknown as {
+        requestPermission?: () => Promise<'granted' | 'denied'>;
+      };
+      if (typeof evtCtor.requestPermission === 'function') {
+        const perm = await evtCtor.requestPermission();
+        if (perm !== 'granted') {
+          setGyroEnabled(false);
+          setGyroNotice('Motion sensor access denied. Drag to look around instead.');
+          return;
+        }
+      }
+      setGyroNotice(null);
+      setCameraMode('fpv');
+      setGyroEnabled(true);
+    } catch {
+      setGyroEnabled(false);
+      setGyroNotice('Motion sensor could not be enabled. Drag to look around.');
+    }
+  }, [gyroEnabled, gyroSupported]);
+
+  const handleSaveSnapshot = useCallback(() => {
+    const dataUrl = viewerRef.current?.captureSnapshotDataUrl?.() ?? null;
+    if (!dataUrl) {
+      setAppError('Could not capture 3D snapshot in this browser context.');
+      return;
+    }
+    const filename = computeSnapshotFilename(
+      activeSession?.name ?? activeSession?.dataset_id ?? 'room',
+      cameraMode,
+    );
+    const link = document.createElement('a');
+    link.href = dataUrl;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+  }, [activeSession?.dataset_id, activeSession?.name, cameraMode]);
+
   const currentQuickRender =
     QUICK_RENDER_MODES.find((m) => m.id === renderMode) ?? QUICK_RENDER_MODES[0];
   const nextQuickRender =
@@ -637,6 +704,7 @@ export function App() {
         measureActive={measureActive}
         onToggleMeasure={() => setMeasureActive((p) => !p)}
         onNewCapture={handleNewCapture}
+        onSaveSnapshot={handleSaveSnapshot}
       />
 
       {inOnboarding ? (
@@ -965,6 +1033,17 @@ export function App() {
                       {tourActive ? 'Stop' : 'Tour'}
                     </button>
 
+                    {cameraMode === 'fpv' && gyroSupported ? (
+                      <button
+                        type="button"
+                        className={`viewport-quick-pill mobile-inline-chrome ${gyroEnabled ? 'is-active' : ''}`}
+                        aria-pressed={gyroEnabled}
+                        onClick={() => void handleToggleGyro()}
+                      >
+                        Gyro
+                      </button>
+                    ) : null}
+
                     <div
                       className="viewport-render-pill-group desktop-inline-chrome"
                       role="group"
@@ -1021,6 +1100,7 @@ export function App() {
           <RightInspectorDrawer
             open={rightOpen}
             onClose={() => setRightOpen(false)}
+            cameraMode={cameraMode}
             measurements={activeMeasurementsWithLocal}
             artifacts={activeSession?.artifacts}
             revision={activeSession?.revision}
@@ -1037,6 +1117,13 @@ export function App() {
             onLightingChange={setLighting}
             exposure={exposure}
             onExposureChange={setExposure}
+            fovDeg={fovDeg}
+            onFovDegChange={setFovDeg}
+            gyroSupported={gyroSupported}
+            gyroEnabled={gyroEnabled}
+            gyroNotice={gyroNotice}
+            onToggleGyro={() => void handleToggleGyro()}
+            onSaveSnapshot={handleSaveSnapshot}
             ceilingCutaway={ceilingCutaway}
             onCeilingCutawayChange={setCeilingCutaway}
             showWallLabels={showWallLabels}

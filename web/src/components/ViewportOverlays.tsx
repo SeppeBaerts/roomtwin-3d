@@ -4,6 +4,8 @@ export interface TouchReticleState {
   x: number;
   y: number;
   snapped: boolean;
+  targetLabel: string;
+  distanceText?: string | null;
 }
 
 interface ViewportOverlaysProps {
@@ -13,6 +15,8 @@ interface ViewportOverlaysProps {
 
 export function ViewportOverlays({ labels, touchReticle }: ViewportOverlaysProps) {
   if (labels.length === 0 && !touchReticle) return null;
+
+  const loupeY = touchReticle ? Math.max(44, Math.round(touchReticle.y) - 34) : 0;
 
   return (
     <div className="viewport-labels-layer" aria-hidden="true">
@@ -30,33 +34,48 @@ export function ViewportOverlays({ labels, touchReticle }: ViewportOverlaysProps
       ))}
 
       {touchReticle ? (
-        <div
-          className={`touch-measure-reticle ${touchReticle.snapped ? 'is-snapped' : ''}`}
-          style={{
-            transform: `translate(${Math.round(touchReticle.x)}px, ${Math.round(touchReticle.y)}px) translate(-50%, -50%)`,
-          }}
-        >
-          <svg
-            width="36"
-            height="36"
-            viewBox="0 0 36 36"
-            fill="none"
-            aria-hidden="true"
+        <>
+          <div
+            className={`measure-loupe-badge ${touchReticle.snapped ? 'is-snapped' : ''}`}
+            data-testid="measure-precision-loupe"
+            style={{
+              transform: `translate(${Math.round(touchReticle.x)}px, ${loupeY}px) translate(-50%, -100%)`,
+            }}
           >
-            <circle
-              cx="18"
-              cy="18"
-              r="11"
-              stroke="currentColor"
-              strokeWidth="1.6"
-            />
-            <line x1="18" y1="2" x2="18" y2="10" stroke="currentColor" strokeWidth="1.6" />
-            <line x1="18" y1="26" x2="18" y2="34" stroke="currentColor" strokeWidth="1.6" />
-            <line x1="2" y1="18" x2="10" y2="18" stroke="currentColor" strokeWidth="1.6" />
-            <line x1="26" y1="18" x2="34" y2="18" stroke="currentColor" strokeWidth="1.6" />
-            <circle cx="18" cy="18" r="2.2" fill="currentColor" />
-          </svg>
-        </div>
+            <span className="loupe-target">{touchReticle.targetLabel}</span>
+            {touchReticle.distanceText ? (
+              <span className="loupe-distance mono-value">{touchReticle.distanceText}</span>
+            ) : null}
+          </div>
+
+          <div
+            className={`touch-measure-reticle ${touchReticle.snapped ? 'is-snapped' : ''}`}
+            style={{
+              transform: `translate(${Math.round(touchReticle.x)}px, ${Math.round(touchReticle.y)}px) translate(-50%, -50%)`,
+            }}
+          >
+            <svg
+              width="36"
+              height="36"
+              viewBox="0 0 36 36"
+              fill="none"
+              aria-hidden="true"
+            >
+              <circle
+                cx="18"
+                cy="18"
+                r="11"
+                stroke="currentColor"
+                strokeWidth="1.6"
+              />
+              <line x1="18" y1="2" x2="18" y2="10" stroke="currentColor" strokeWidth="1.6" />
+              <line x1="18" y1="26" x2="18" y2="34" stroke="currentColor" strokeWidth="1.6" />
+              <line x1="2" y1="18" x2="10" y2="18" stroke="currentColor" strokeWidth="1.6" />
+              <line x1="26" y1="18" x2="34" y2="18" stroke="currentColor" strokeWidth="1.6" />
+              <circle cx="18" cy="18" r="2.2" fill="currentColor" />
+            </svg>
+          </div>
+        </>
       ) : null}
     </div>
   );

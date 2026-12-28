@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { RoomMeasurements, Vec2 } from '../types/contracts';
 import {
+  clampArchitecturalFov,
   clampPointInsidePolygonXZ,
   clampProjectedLabel,
   computeCapturePhases,
@@ -12,13 +13,18 @@ import {
   computeMatchedVerticalFovDeg,
   computeNearestClearance,
   computePolygonCentroidXZ,
+  computeSnapshotFilename,
   computeVerticalFovDeg,
   distanceToFurnitureFootprintXZ,
   extractSnapCandidates,
+  extractWallIdFromAttachment,
+  formatMeasureTargetBadge,
   getDefaultPhotoFitMode,
   getFloorplanFurnitureLabel,
   getFloorplanVerticalWallOffsetM,
+  getInteriorLampMoodPreset,
   getWindowSkyPreset,
+  isCeilingCutawayFixture,
   isPointInPolygonXZ,
   isWallCutawayFacing,
   kelvinToHexColor,
@@ -531,5 +537,64 @@ describe('3D geometry and camera math utilities', () => {
     // Tiny sliver (<14px wide) stays hidden
     const tinyLayout = computeFloorplanLabelLayout(0.2, 0.9, 'Console', 50);
     expect(tinyLayout.show).toBe(false);
+  });
+
+  it('returns mood-reactive interior_lamp_bulb intensities and warm point light params', () => {
+    const evening = getInteriorLampMoodPreset('evening_warm');
+    expect(evening.emissiveIntensity).toBeCloseTo(1.8, 2);
+    expect(evening.pointLightColorHex).toBe(0xffcf96);
+    expect(evening.pointLightDistance).toBeCloseTo(4.5, 2);
+    expect(evening.pointLightDecay).toBe(2);
+    expect(evening.pointLightIntensity).toBeGreaterThan(0);
+
+    const golden = getInteriorLampMoodPreset('golden_hour');
+    expect(golden.emissiveIntensity).toBeCloseTo(0.7, 2);
+    expect(golden.pointLightIntensity).toBeGreaterThan(0);
+    expect(golden.pointLightIntensity).toBeLessThan(evening.pointLightIntensity);
+
+    const daylight = getInteriorLampMoodPreset('daylight');
+    expect(daylight.emissiveIntensity).toBeCloseTo(0.15, 2);
+    expect(daylight.pointLightIntensity).toBe(0);
+  });
+
+  it('classifies trim_curtain_* wall ownership and fixture_pendant_* vs fixture_lamp_* cutaway cleanly', () => {
+    const openingMap = new Map<string, string>([['window_0', 'wall_2']]);
+    expect(extractWallIdFromAttachment('trim_curtain_wall_2_0', undefined, openingMap)).toBe('wall_2');
+    expect(extractWallIdFromAttachment('trim_curtain_1_1', undefined, openingMap)).toBe('wall_1');
+    expect(extractWallIdFromAttachment('trim_curtain_custom', 'wall_3', openingMap)).toBe('wall_3');
+    expect(extractWallIdFromAttachment('trim_curtain_custom', 0, openingMap)).toBe('wall_0');
+    expect(extractWallIdFromAttachment('trim_wall_cap_2', undefined, openingMap)).toBe('wall_2');
+    expect(extractWallIdFromAttachment('trim_baseboard_1', undefined, openingMap)).toBe('wall_1');
+    expect(extractWallIdFromAttachment('window_0', undefined, openingMap)).toBe('wall_2');
+    expect(extractWallIdFromAttachment('furniture_sofa_0', undefined, openingMap)).toBeNull();
+
+    expect(isCeilingCutawayFixture('ceiling')).toBe(true);
+    expect(isCeilingCutawayFixture('ceiling_main')).toBe(true);
+    expect(isCeilingCutawayFixture('fixture_pendant_0')).toBe(true);
+    expect(isCeilingCutawayFixture('fixture_lamp_0')).toBe(false);
+    expect(isCeilingCutawayFixture('fixture_lamp_floor')).toBe(false);
+    expect(isCeilingCutawayFixture('wall_0')).toBe(false);
+  });
+
+  it('formats Measure Mode Precision Target Loupe badges, snapshot filenames, and FOV bounds', () => {
+    const candidates = [
+      { id: 'corner_0_floor', point: [0, 0, 0] as [number, number, number], kind: 'corner' as const },
+      { id: 'wall_0_mid_floor', point: [1, 0, 0] as [number, number, number], kind: 'midpoint' as const },
+      { id: 'furniture_sofa_0_top_0', point: [2, 0.8, 0] as [number, number, number], kind: 'furniture' as const },
+    ];
+    expect(formatMeasureTargetBadge(true, 'corner_0_floor', candidates)).toBe('Wall Corner');
+    expect(formatMeasureTargetBadge(true, 'wall_0_mid_floor', candidates)).toBe('Floor Edge');
+    expect(formatMeasureTargetBadge(true, 'furniture_sofa_0_top_0', candidates)).toBe('Furniture Corner');
+    expect(formatMeasureTargetBadge(false, 'corner_0_floor', candidates)).toBe('Surface');
+    expect(formatMeasureTargetBadge(true, null, candidates)).toBe('Surface');
+
+    expect(computeSnapshotFilename('Corner Sunlit Studio (LiDAR)', 'fpv')).toBe(
+      'roomtwin-corner-sunlit-studio-lidar-fpv.png',
+    );
+    expect(computeSnapshotFilename('', 'dollhouse')).toBe('roomtwin-room-dollhouse.png');
+
+    expect(clampArchitecturalFov(40)).toBe(52);
+    expect(clampArchitecturalFov(60)).toBe(60);
+    expect(clampArchitecturalFov(90)).toBe(74);
   });
 });
