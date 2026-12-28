@@ -337,7 +337,7 @@ export interface RoomTwinViewerHandle {
   focusEntity: (nodeName: string) => void;
   setPhotoFrame: (frameId: string | null) => void;
   projectPoint: (point: Vec3) => { x: number; y: number; visible: boolean };
-  startGuidedTour?: () => void;
+  startGuidedTour?: () => boolean;
   stopGuidedTour?: () => void;
 }
 

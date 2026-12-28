@@ -768,8 +768,8 @@ export class RoomSceneManager {
         polygonOffsetUnits: -1,
       });
       const decal = new THREE.Mesh(geo, mat);
-      decal.rotation.x = -Math.PI / 2;
-      decal.rotation.z = -item.yaw_rad;
+      decal.rotation.order = 'YXZ';
+      decal.rotation.set(-Math.PI / 2, item.yaw_rad, 0);
       decal.position.set(cx, 0.003, cz);
       decal.renderOrder = 1;
       this.contactShadowGroup.add(decal);
@@ -1275,12 +1275,12 @@ export class RoomSceneManager {
     this.updateCeilingVisibility();
   }
 
-  public startGuidedTour(): void {
-    if (!this.glbLoaded) return;
+  public startGuidedTour(): boolean {
+    if (!this.glbLoaded) return false;
     if (this.heroViewpoints.length === 0) {
       this.heroViewpoints = computeHeroFpvViewpoints(this.measurements, EYE_HEIGHT_M);
     }
-    if (this.heroViewpoints.length === 0) return;
+    if (this.heroViewpoints.length === 0) return false;
 
     this.cameraAnim = null;
     if (this.cameraMode !== 'fpv') {
@@ -1301,6 +1301,7 @@ export class RoomSceneManager {
     this.tourToTarget.set(...first.lookTarget);
 
     this.callbacks.onTourStateChange?.(true);
+    return true;
   }
 
   public stopGuidedTour(): void {
@@ -1442,6 +1443,7 @@ export class RoomSceneManager {
   }
 
   public setPhotoFrame(frameId: string | null): void {
+    this.stopGuidedTour();
     this.activePhotoFrameId = frameId;
     if (!frameId) return;
     const frame = this.photoFrames.find((f) => f.frame_id === frameId);

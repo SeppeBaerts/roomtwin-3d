@@ -329,8 +329,8 @@ export function App() {
     } else {
       setCameraMode('fpv');
       setMeasureActive(false);
-      viewerRef.current?.startGuidedTour();
-      setTourActive(true);
+      const started = viewerRef.current?.startGuidedTour() ?? false;
+      setTourActive(Boolean(started));
     }
   }, [tourActive]);
 
@@ -815,11 +815,13 @@ export function App() {
               cameraMode !== 'topdown' &&
               cameraMode !== 'photo' ? (
                 <>
-                  <div className="viewport-hud-pill" aria-hidden="true">
-                    <span>{cameraMode === 'fpv' ? 'Walkthrough 1.58 m' : 'Dollhouse 3D'}</span>
-                    <span className="hud-sep">|</span>
-                    <span>{renderMode.toUpperCase()}</span>
-                  </div>
+                  {!selectedFurniture ? (
+                    <div className="viewport-hud-pill" aria-hidden="true">
+                      <span>{cameraMode === 'fpv' ? 'Walkthrough 1.58 m' : 'Dollhouse 3D'}</span>
+                      <span className="hud-sep">|</span>
+                      <span>{renderMode.toUpperCase()}</span>
+                    </div>
+                  ) : null}
 
                   <div
                     className="viewport-quick-controls"

@@ -673,8 +673,9 @@ tr[tabindex='0']:focus-visible {
   align-items: center;
   justify-content: center;
   align-self: center;
-  min-height: 36px;
-  padding: 0 14px;
+  min-height: 44px;
+  min-width: 44px;
+  padding: 0 16px;
   border-radius: var(--radius-pill);
   border: 1px solid rgba(138, 90, 24, 0.28);
   background: var(--state-warn-bg);
@@ -2054,7 +2055,10 @@ dialog.studio-dialog:modal {
     height: 44px;
   }
 
-  .mobile-unit-btn {
+  .mobile-unit-btn,
+  .viewport-quick-pill,
+  .viewport-render-btn,
+  .segmented-btn {
     min-height: 44px;
     min-width: 44px;
     padding: 0 12px;
@@ -2110,11 +2114,6 @@ dialog.studio-dialog:modal {
 
   .photo-thumb-btn img {
     height: 34px;
-  }
-
-  .segmented-btn {
-    min-height: 38px;
-    padding: 0 10px;
   }
 
   .viewport-quick-controls {
