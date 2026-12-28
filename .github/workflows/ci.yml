@@ -1,0 +1,403 @@
+name: RoomTwin 3D CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  contracts-and-hygiene:
+    name: Contracts, Schemas, and No-Emoji Gate
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install schema validation dependencies
+        run: python3 -m pip install --quiet jsonschema
+
+      - name: Validate JSON schemas and enforce zero-emoji policy
+        run: |
+          python3 - <<'PY'
+          import json
+          import pathlib
+          import re
+          import sys
+          from jsonschema import Draft202012Validator, ValidationError
+          from referencing import Registry, Resource
+
+          root = pathlib.Path(".")
+          schema_files = sorted((root / "contracts").glob("*.schema.json"))
+          if len(schema_files) < 3:
+              print(f"Expected at least 3 schema files, found {len(schema_files)}")
+              sys.exit(1)
+
+          schemas_by_name = {}
+          resources = []
+
+          def validate_regex_patterns(node, path_str):
+              if isinstance(node, dict):
+                  if "pattern" in node and isinstance(node["pattern"], str):
+                      try:
+                          re.compile(node["pattern"])
+                      except re.error as exc:
+                          raise ValueError(f"Invalid regex in {path_str}: {node['pattern']!r} ({exc})") from exc
+                  for k, v in node.items():
+                      validate_regex_patterns(v, f"{path_str}.{k}")
+              elif isinstance(node, list):
+                  for idx, item in enumerate(node):
+                      validate_regex_patterns(item, f"{path_str}[{idx}]")
+
+          for path in schema_files:
+              data = json.loads(path.read_text(encoding="utf-8"))
+              for key in ("$schema", "$id", "title", "type"):
+                  if key not in data:
+                      print(f"Schema {path} missing required top-level key: {key}")
+                      sys.exit(1)
+              Draft202012Validator.check_schema(data)
+              validate_regex_patterns(data, path.name)
+              schemas_by_name[path.name] = data
+              resources.append((data["$id"], Resource.from_contents(data)))
+              print(f"Validated Draft 2020-12 schema and patterns: {path}")
+
+          registry = Registry().with_resources(resources)
+
+          # Positive and negative smoke tests across all 3 schemas (including cross-file $ref)
+          bundle_validator = Draft202012Validator(
+              schemas_by_name["capture_bundle.schema.json"], registry=registry
+          )
+          measurements_validator = Draft202012Validator(
+              schemas_by_name["measurements.schema.json"], registry=registry
+          )
+          result_validator = Draft202012Validator(
+              schemas_by_name["reconstruction_result.schema.json"], registry=registry
+          )
+
+          valid_bundle = {
+              "schema_version": "1.0.0",
+              "session_name": "Smoke RGB Session",
+              "sensor_mode": "rgb_only",
+              "frames": [
+                  {"frame_id": f"frame_{i:03d}", "rgb_filename": f"frame_{i:03d}.jpg", "depth_scale_m_per_unit": None}
+                  for i in range(3)
+              ],
+          }
+          bundle_validator.validate(valid_bundle)
+
+          for bad_name in ("..", ".", ".hidden.jpg", "foo..bar.jpg", "sub/frame.jpg"):
+              bad_bundle = json.loads(json.dumps(valid_bundle))
+              bad_bundle["frames"][0]["rgb_filename"] = bad_name
+              try:
+                  bundle_validator.validate(bad_bundle)
+                  print(f"ERROR: capture_bundle accepted forbidden filename: {bad_name!r}")
+                  sys.exit(1)
+              except ValidationError:
+                  pass
+
+          valid_measurements = {
+              "schema_version": "1.0.0",
+              "room_id": "room_smoke_01",
+              "units": "meters",
+              "coordinate_system": "right_handed_y_up_meters",
+              "scale_calibrated": True,
+              "scale_factor": 1.0,
+              "accuracy_estimate": {
+                  "mode": "lidar_rgbd",
+                  "wall_error_bound_cm": 1.5,
+                  "area_error_bound_pct": 0.8,
+                  "confidence_level": "high",
+              },
+              "summary": {
+                  "floor_area_m2": 22.68,
+                  "wall_area_m2": 53.76,
+                  "net_wall_area_m2": 48.20,
+                  "volume_m3": 63.50,
+                  "perimeter_m": 19.20,
+                  "ceiling_height_m": 2.80,
+                  "wall_count": 4,
+                  "opening_count": 1,
+                  "furniture_count": 1,
+                  "bounding_box_m": {
+                      "min_xyz": [-2.7, 0.0, -2.1],
+                      "max_xyz": [2.7, 2.8, 2.1],
+                      "width_x": 5.4,
+                      "height_y": 2.8,
+                      "depth_z": 4.2,
+                  },
+              },
+              "floor_polygon_xz": [[-2.7, -2.1], [2.7, -2.1], [2.7, 2.1], [-2.7, 2.1]],
+              "walls": [
+                  {
+                      "wall_id": "wall_0",
+                      "mesh_node_name": "wall_0",
+                      "start_xz": [-2.7, -2.1],
+                      "end_xz": [2.7, -2.1],
+                      "length_m": 5.4,
+                      "height_m": 2.8,
+                      "area_m2": 15.12,
+                      "inward_normal": [0.0, 0.0, 1.0],
+                  },
+                  {
+                      "wall_id": "wall_1",
+                      "mesh_node_name": "wall_1",
+                      "start_xz": [2.7, -2.1],
+                      "end_xz": [2.7, 2.1],
+                      "length_m": 4.2,
+                      "height_m": 2.8,
+                      "area_m2": 11.76,
+                      "inward_normal": [-1.0, 0.0, 0.0],
+                  },
+                  {
+                      "wall_id": "wall_2",
+                      "mesh_node_name": "wall_2",
+                      "start_xz": [2.7, 2.1],
+                      "end_xz": [-2.7, 2.1],
+                      "length_m": 5.4,
+                      "height_m": 2.8,
+                      "area_m2": 15.12,
+                      "inward_normal": [0.0, 0.0, -1.0],
+                  },
+              ],
+              "openings": [],
+              "furniture": [
+                  {
+                      "object_id": "furniture_sofa_0",
+                      "label": "Sectional Sofa",
+                      "category": "seating",
+                      "mesh_node_name": "furniture_sofa_0",
+                      "center_xyz": [0.0, 0.42, 0.5],
+                      "dimensions_xyz": [2.4, 0.84, 0.95],
+                      "yaw_rad": 0.0,
+                      "confidence": 0.94,
+                  }
+              ],
+              "annotations": [],
+          }
+          measurements_validator.validate(valid_measurements)
+
+          for bad_dims in ([0.0, 0.8, 0.9], [-1.0, 0.8, 0.9]):
+              bad_m = json.loads(json.dumps(valid_measurements))
+              bad_m["furniture"][0]["dimensions_xyz"] = bad_dims
+              try:
+                  measurements_validator.validate(bad_m)
+                  print(f"ERROR: measurements schema accepted non-positive dimensions_xyz: {bad_dims}")
+                  sys.exit(1)
+              except ValidationError:
+                  pass
+
+          valid_result = {
+              "schema_version": "1.0.0",
+              "session_id": "ses_smoke_01",
+              "name": "Living Room Smoke",
+              "dataset_id": "modern_living_room",
+              "sensor_mode": "lidar_rgbd",
+              "status": "completed",
+              "current_stage": "completed",
+              "progress_pct": 100.0,
+              "scale_calibrated": True,
+              "scale_factor": 1.0,
+              "frame_count": 12,
+              "stage_timings_ms": {"ingesting": 180.0},
+              "warnings": [],
+              "measurements": valid_measurements,
+              "created_at": "2026-12-28T00:30:00Z",
+              "updated_at": "2026-12-28T00:30:04Z",
+          }
+          result_validator.validate(valid_result)
+
+          bad_result = json.loads(json.dumps(valid_result))
+          bad_result["measurements"]["furniture"][0]["dimensions_xyz"] = [0.0, 1.0, 1.0]
+          try:
+              result_validator.validate(bad_result)
+              print("ERROR: reconstruction_result $ref failed to reject invalid measurements payload")
+              sys.exit(1)
+          except ValidationError:
+              pass
+
+          print("All schema positive/negative smoke checks and cross-file $ref validations passed.")
+
+          # Enforce strict no-emoji / no-dingbat policy on tracked text files
+          text_exts = {
+              ".md", ".json", ".yml", ".yaml", ".py", ".ts", ".tsx",
+              ".js", ".jsx", ".css", ".html", ".dart", ".swift", ".kt", ".sh",
+              ".xml", ".kts", ".gradle", ".plist", ".toml", ".svg", ".txt",
+          }
+          skip_dirs = {".git", "node_modules", ".venv", "venv", "dist", "build", ".dart_tool"}
+
+          def is_forbidden_codepoint(cp: int) -> bool:
+              return (
+                  0x1F000 <= cp <= 0x1FAFF
+                  or 0x2600 <= cp <= 0x27BF
+                  or 0x2300 <= cp <= 0x23FF
+                  or 0x2B00 <= cp <= 0x2BFF
+                  or 0xFE00 <= cp <= 0xFE0F
+                  or cp in (0x200D, 0x20E3)
+              )
+
+          violations = []
+          for p in root.rglob("*"):
+              if not p.is_file():
+                  continue
+              if any(part in skip_dirs for part in p.parts):
+                  continue
+              if p.suffix.lower() not in text_exts:
+                  continue
+              try:
+                  content = p.read_text(encoding="utf-8")
+              except UnicodeDecodeError:
+                  continue
+              for lineno, line in enumerate(content.splitlines(), start=1):
+                  for ch in line:
+                      if is_forbidden_codepoint(ord(ch)):
+                          violations.append(f"{p}:{lineno}: forbidden Unicode symbol U+{ord(ch):04X}")
+                          break
+
+          if violations:
+              print("No-emoji policy violations detected:")
+              for v in violations:
+                  print("  " + v)
+              sys.exit(1)
+
+          print("No-emoji policy check passed with zero violations.")
+          PY
+
+  backend:
+    name: Backend Reconstruction Engine (pytest)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check if backend package exists
+        id: check
+        run: |
+          if [ -f backend/requirements.txt ] || [ -f backend/pyproject.toml ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Setup Python 3.12
+        if: steps.check.outputs.exists == 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install backend dependencies
+        if: steps.check.outputs.exists == 'true'
+        working-directory: backend
+        run: |
+          python3 -m pip install --upgrade pip
+          if [ -f requirements.txt ]; then
+            pip install -r requirements.txt
+          elif [ -f pyproject.toml ]; then
+            pip install -e ".[dev]"
+          fi
+
+      - name: Run backend test suite
+        if: steps.check.outputs.exists == 'true'
+        working-directory: backend
+        run: pytest -v
+
+  web:
+    name: Web 3D Walkthrough Studio (Typecheck, Build, Vitest)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check if web package exists
+        id: check
+        run: |
+          if [ -f web/package.json ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Setup Node.js 22
+        if: steps.check.outputs.exists == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install web dependencies
+        if: steps.check.outputs.exists == 'true'
+        working-directory: web
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install
+          fi
+
+      - name: Typecheck web application
+        if: steps.check.outputs.exists == 'true'
+        working-directory: web
+        run: |
+          if node -e 'const p = require("./package.json"); process.exit(p.scripts && p.scripts.typecheck ? 0 : 1)'; then
+            npm run typecheck
+          else
+            npx tsc --noEmit
+          fi
+
+      - name: Build web application
+        if: steps.check.outputs.exists == 'true'
+        working-directory: web
+        run: npm run build
+
+      - name: Run web unit tests
+        if: steps.check.outputs.exists == 'true'
+        working-directory: web
+        env:
+          CI: "true"
+        run: npm test
+
+  mobile:
+    name: Mobile Capture App (Flutter Analyze and Test)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check if mobile package exists
+        id: check
+        run: |
+          if [ -f mobile/pubspec.yaml ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Setup Flutter
+        if: steps.check.outputs.exists == 'true'
+        uses: subosito/flutter-action@v2
+        with:
+          channel: "stable"
+          cache: true
+
+      - name: Install Flutter packages
+        if: steps.check.outputs.exists == 'true'
+        working-directory: mobile
+        run: flutter pub get
+
+      - name: Analyze Flutter code
+        if: steps.check.outputs.exists == 'true'
+        working-directory: mobile
+        run: flutter analyze
+
+      - name: Run Flutter tests
+        if: steps.check.outputs.exists == 'true'
+        working-directory: mobile
+        run: flutter test

@@ -1,0 +1,325 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://roomtwin.dev/schemas/measurements.schema.json",
+  "title": "RoomTwin 3D Room Measurements",
+  "description": "Schema for measurements.json artifact and embedded room metric geometry.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "room_id",
+    "units",
+    "coordinate_system",
+    "scale_calibrated",
+    "accuracy_estimate",
+    "summary",
+    "floor_polygon_xz",
+    "walls",
+    "openings",
+    "furniture",
+    "annotations"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "1.0.0"
+    },
+    "room_id": {
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9_-]{3,64}$"
+    },
+    "units": {
+      "type": "string",
+      "const": "meters"
+    },
+    "coordinate_system": {
+      "type": "string",
+      "const": "right_handed_y_up_meters"
+    },
+    "scale_calibrated": {
+      "type": "boolean"
+    },
+    "scale_factor": {
+      "type": "number",
+      "exclusiveMinimum": 0,
+      "default": 1.0
+    },
+    "accuracy_estimate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "mode",
+        "wall_error_bound_cm",
+        "area_error_bound_pct",
+        "confidence_level"
+      ],
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": [
+            "lidar_rgbd",
+            "arcore_depth",
+            "rgb_only"
+          ]
+        },
+        "wall_error_bound_cm": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "area_error_bound_pct": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "confidence_level": {
+          "type": "string",
+          "enum": [
+            "high",
+            "medium",
+            "uncalibrated"
+          ]
+        }
+      }
+    },
+    "summary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "floor_area_m2",
+        "wall_area_m2",
+        "net_wall_area_m2",
+        "volume_m3",
+        "perimeter_m",
+        "ceiling_height_m",
+        "wall_count",
+        "opening_count",
+        "furniture_count",
+        "bounding_box_m"
+      ],
+      "properties": {
+        "floor_area_m2": { "type": "number", "exclusiveMinimum": 0 },
+        "wall_area_m2": { "type": "number", "exclusiveMinimum": 0 },
+        "net_wall_area_m2": { "type": "number", "minimum": 0 },
+        "volume_m3": { "type": "number", "exclusiveMinimum": 0 },
+        "perimeter_m": { "type": "number", "exclusiveMinimum": 0 },
+        "ceiling_height_m": { "type": "number", "exclusiveMinimum": 0 },
+        "wall_count": { "type": "integer", "minimum": 3 },
+        "opening_count": { "type": "integer", "minimum": 0 },
+        "furniture_count": { "type": "integer", "minimum": 0 },
+        "bounding_box_m": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "min_xyz",
+            "max_xyz",
+            "width_x",
+            "height_y",
+            "depth_z"
+          ],
+          "properties": {
+            "min_xyz": { "$ref": "#/$defs/Vec3" },
+            "max_xyz": { "$ref": "#/$defs/Vec3" },
+            "width_x": { "type": "number", "exclusiveMinimum": 0 },
+            "height_y": { "type": "number", "exclusiveMinimum": 0 },
+            "depth_z": { "type": "number", "exclusiveMinimum": 0 }
+          }
+        }
+      }
+    },
+    "floor_polygon_xz": {
+      "type": "array",
+      "description": "Ordered 2D footprint vertices [x, z] in meters forming a closed non-self-intersecting polygon.",
+      "minItems": 3,
+      "items": {
+        "$ref": "#/$defs/Vec2"
+      }
+    },
+    "walls": {
+      "type": "array",
+      "minItems": 3,
+      "items": {
+        "$ref": "#/$defs/WallSegment"
+      }
+    },
+    "openings": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/RoomOpening"
+      }
+    },
+    "furniture": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/FurnitureObject"
+      }
+    },
+    "light_portals": {
+      "type": "array",
+      "description": "Estimated daylight or primary interior light portals for Three.js PBR lighting.",
+      "items": {
+        "$ref": "#/$defs/LightPortal"
+      }
+    },
+    "annotations": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/MeasurementAnnotation"
+      }
+    }
+  },
+  "$defs": {
+    "Vec2": {
+      "type": "array",
+      "items": { "type": "number" },
+      "minItems": 2,
+      "maxItems": 2
+    },
+    "Vec3": {
+      "type": "array",
+      "items": { "type": "number" },
+      "minItems": 3,
+      "maxItems": 3
+    },
+    "PositiveVec3": {
+      "type": "array",
+      "items": { "type": "number", "exclusiveMinimum": 0 },
+      "minItems": 3,
+      "maxItems": 3
+    },
+    "WallSegment": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "wall_id",
+        "mesh_node_name",
+        "start_xz",
+        "end_xz",
+        "length_m",
+        "height_m",
+        "area_m2",
+        "inward_normal"
+      ],
+      "properties": {
+        "wall_id": { "type": "string", "pattern": "^wall_[0-9]+$" },
+        "mesh_node_name": { "type": "string", "pattern": "^wall_[0-9]+$" },
+        "label": { "type": "string", "maxLength": 64 },
+        "start_xz": { "$ref": "#/$defs/Vec2" },
+        "end_xz": { "$ref": "#/$defs/Vec2" },
+        "length_m": { "type": "number", "exclusiveMinimum": 0 },
+        "height_m": { "type": "number", "exclusiveMinimum": 0 },
+        "area_m2": { "type": "number", "exclusiveMinimum": 0 },
+        "inward_normal": { "$ref": "#/$defs/Vec3" },
+        "surface_material": { "type": "string", "maxLength": 64 }
+      }
+    },
+    "RoomOpening": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "opening_id",
+        "opening_type",
+        "wall_id",
+        "mesh_node_name",
+        "offset_along_wall_m",
+        "width_m",
+        "height_m",
+        "sill_height_m",
+        "center_xyz"
+      ],
+      "properties": {
+        "opening_id": { "type": "string", "pattern": "^(window|door)_[0-9]+$" },
+        "opening_type": { "type": "string", "enum": ["window", "door"] },
+        "wall_id": { "type": "string", "pattern": "^wall_[0-9]+$" },
+        "mesh_node_name": { "type": "string", "pattern": "^(window|door)_[0-9]+$" },
+        "offset_along_wall_m": { "type": "number", "minimum": 0 },
+        "width_m": { "type": "number", "exclusiveMinimum": 0 },
+        "height_m": { "type": "number", "exclusiveMinimum": 0 },
+        "sill_height_m": { "type": "number", "minimum": 0 },
+        "center_xyz": { "$ref": "#/$defs/Vec3" }
+      }
+    },
+    "FurnitureObject": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "object_id",
+        "label",
+        "category",
+        "mesh_node_name",
+        "center_xyz",
+        "dimensions_xyz",
+        "yaw_rad",
+        "confidence"
+      ],
+      "properties": {
+        "object_id": { "type": "string", "pattern": "^furniture_[a-z0-9_]+$" },
+        "label": { "type": "string", "maxLength": 80 },
+        "category": { "type": "string", "maxLength": 48 },
+        "mesh_node_name": { "type": "string", "pattern": "^furniture_[a-z0-9_]+$" },
+        "center_xyz": { "$ref": "#/$defs/Vec3" },
+        "dimensions_xyz": { "$ref": "#/$defs/PositiveVec3" },
+        "yaw_rad": { "type": "number" },
+        "confidence": { "type": "number", "minimum": 0.0, "maximum": 1.0 }
+      }
+    },
+    "LightPortal": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "portal_id",
+        "position_xyz",
+        "inward_normal",
+        "width_m",
+        "height_m",
+        "intensity",
+        "color_kelvin"
+      ],
+      "properties": {
+        "portal_id": { "type": "string", "maxLength": 64 },
+        "position_xyz": { "$ref": "#/$defs/Vec3" },
+        "inward_normal": { "$ref": "#/$defs/Vec3" },
+        "width_m": { "type": "number", "exclusiveMinimum": 0 },
+        "height_m": { "type": "number", "exclusiveMinimum": 0 },
+        "intensity": { "type": "number", "exclusiveMinimum": 0 },
+        "color_kelvin": { "type": "number", "minimum": 1800, "maximum": 12000 }
+      }
+    },
+    "MeasurementAnnotation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "annotation_id",
+        "label",
+        "raw_point_a",
+        "raw_point_b",
+        "snapped_point_a",
+        "snapped_point_b",
+        "snapped_a",
+        "snapped_b",
+        "distance_m",
+        "horizontal_distance_m",
+        "vertical_delta_m",
+        "delta_xyz",
+        "accuracy_bound_cm",
+        "scale_calibrated"
+      ],
+      "properties": {
+        "annotation_id": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "label": { "type": "string", "maxLength": 120 },
+        "raw_point_a": { "$ref": "#/$defs/Vec3" },
+        "raw_point_b": { "$ref": "#/$defs/Vec3" },
+        "snapped_point_a": { "$ref": "#/$defs/Vec3" },
+        "snapped_point_b": { "$ref": "#/$defs/Vec3" },
+        "snapped_a": { "type": "boolean" },
+        "snapped_b": { "type": "boolean" },
+        "snap_target_a": { "type": ["string", "null"], "maxLength": 64 },
+        "snap_target_b": { "type": ["string", "null"], "maxLength": 64 },
+        "distance_m": { "type": "number", "minimum": 0 },
+        "horizontal_distance_m": { "type": "number", "minimum": 0 },
+        "vertical_delta_m": { "type": "number" },
+        "delta_xyz": { "$ref": "#/$defs/Vec3" },
+        "accuracy_bound_cm": { "type": "number", "exclusiveMinimum": 0 },
+        "scale_calibrated": { "type": "boolean" }
+      }
+    }
+  }
+}

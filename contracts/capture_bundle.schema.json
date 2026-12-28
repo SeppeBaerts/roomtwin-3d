@@ -1,0 +1,223 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://roomtwin.dev/schemas/capture_bundle.schema.json",
+  "title": "RoomTwin 3D Capture Bundle Manifest",
+  "description": "Schema for manifest.json accompanying multi-view RGB and optional LiDAR/ARCore depth frames.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "sensor_mode",
+    "frames"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "1.0.0"
+    },
+    "session_name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 120
+    },
+    "sensor_mode": {
+      "type": "string",
+      "enum": [
+        "lidar_rgbd",
+        "arcore_depth",
+        "rgb_only"
+      ]
+    },
+    "coordinate_system": {
+      "type": "string",
+      "const": "right_handed_y_up_meters",
+      "default": "right_handed_y_up_meters"
+    },
+    "captured_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "device_info": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "platform": {
+          "type": "string",
+          "enum": [
+            "ios",
+            "android",
+            "web",
+            "synthetic"
+          ]
+        },
+        "device_model": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "os_version": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "has_lidar": {
+          "type": "boolean"
+        },
+        "has_depth_api": {
+          "type": "boolean"
+        }
+      }
+    },
+    "scale_reference": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "description": "Optional known physical dimension used to lock metric scale in rgb_only captures.",
+      "required": [
+        "known_distance_m"
+      ],
+      "properties": {
+        "reference_type": {
+          "type": "string",
+          "enum": [
+            "wall_length",
+            "ceiling_height",
+            "door_height",
+            "custom_segment"
+          ],
+          "default": "custom_segment"
+        },
+        "known_distance_m": {
+          "type": "number",
+          "minimum": 0.1,
+          "maximum": 50.0
+        },
+        "label": {
+          "type": "string",
+          "maxLength": 80
+        }
+      }
+    },
+    "frames": {
+      "type": "array",
+      "minItems": 3,
+      "maxItems": 60,
+      "items": {
+        "$ref": "#/$defs/CaptureFrame"
+      }
+    }
+  },
+  "$defs": {
+    "CameraIntrinsics": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "width",
+        "height",
+        "fx",
+        "fy",
+        "cx",
+        "cy"
+      ],
+      "properties": {
+        "width": {
+          "type": "integer",
+          "minimum": 64,
+          "maximum": 8192
+        },
+        "height": {
+          "type": "integer",
+          "minimum": 64,
+          "maximum": 8192
+        },
+        "fx": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "fy": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "cx": {
+          "type": "number",
+          "minimum": 0
+        },
+        "cy": {
+          "type": "number",
+          "minimum": 0
+        },
+        "distortion_coeffs": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          },
+          "minItems": 4,
+          "maxItems": 8
+        }
+      }
+    },
+    "CaptureFrame": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "frame_id",
+        "rgb_filename"
+      ],
+      "properties": {
+        "frame_id": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_-]{1,64}$"
+        },
+        "rgb_filename": {
+          "type": "string",
+          "pattern": "^(?!.*\\.\\.)[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$"
+        },
+        "depth_filename": {
+          "type": ["string", "null"],
+          "pattern": "^(?!.*\\.\\.)[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$"
+        },
+        "confidence_filename": {
+          "type": ["string", "null"],
+          "pattern": "^(?!.*\\.\\.)[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$"
+        },
+        "depth_scale_m_per_unit": {
+          "type": ["number", "null"],
+          "exclusiveMinimum": 0,
+          "default": 0.001
+        },
+        "timestamp_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "intrinsics": {
+          "oneOf": [
+            { "$ref": "#/$defs/CameraIntrinsics" },
+            { "type": "null" }
+          ]
+        },
+        "pose_c2w_4x4": {
+          "type": ["array", "null"],
+          "description": "Row-major 16-float camera-to-world transform in right-handed Y-up meters.",
+          "items": {
+            "type": "number"
+          },
+          "minItems": 16,
+          "maxItems": 16
+        },
+        "tracking_state": {
+          "type": "string",
+          "enum": [
+            "normal",
+            "limited",
+            "unavailable"
+          ],
+          "default": "normal"
+        },
+        "blur_score": {
+          "type": ["number", "null"],
+          "minimum": 0
+        },
+        "exposure_ev": {
+          "type": ["number", "null"]
+        }
+      }
+    }
+  }
+}
