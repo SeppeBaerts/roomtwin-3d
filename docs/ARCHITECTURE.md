@@ -164,7 +164,7 @@ sequenceDiagram
 
     Mobile->>Sensor: startSession(mode, minTranslationM=0.25, minRotationDeg=15)
     loop Room Scanning Guidance
-        Sensor-->>Mobile: EventChannel pose_update (pose, coverage_ratio, blur_score)
+        Sensor-->>Mobile: EventChannel pose_update (poseC2w4x4, coverageRatio, blurScore)
         Mobile->>Sensor: captureKeyframe()
         Sensor-->>Mobile: RGB JPEG + Depth PNG + Intrinsics + 4x4 Pose
     end
@@ -190,7 +190,7 @@ sequenceDiagram
     API-->>Web: Snapped 3D points, distance_m, delta_xyz, accuracy_bound_cm
 
     opt RGB-Only Scale Calibration
-        Web->>API: POST /api/sessions/{session_id}/calibrate-scale (reference_distance_m, measured_distance_m)
+        Web->>API: POST /api/sessions/{session_id}/calibrate-scale (point_a, point_b, known_distance_m)
         API->>Engine: Rescale Geometry, Re-export GLB/PLY/USDZ/SVG/JSON
         API-->>Web: Updated SessionStatus (scale_calibrated=true)
     end
@@ -219,14 +219,14 @@ xychart-beta
 
 ### Reconstruction Pipeline Stage Latency Budget
 
-Latency budget measured on a standard 4-core CPU server for a 12-frame `640x480` room capture (total ~3.67 s in RGB-D / fast SfM mode):
+Latency budget measured on a standard 4-core CPU server for a 12-frame `640x480` room capture (total `2840 ms` / `2.84 s` in RGB-D mode; `3980 ms` / `3.98 s` in RGB-Only photogrammetry mode). The chart below plots the upper-bound RGB-Only stage budget:
 
 ```mermaid
 xychart-beta
-    title "Reconstruction Pipeline Stage Latency Budget (12-Frame Capture, ms)"
+    title "Reconstruction Pipeline Stage Latency Budget (12-Frame RGB-Only, ms)"
     x-axis ["Ingest", "Pose/SfM", "Fusion", "RANSAC", "UV Bake", "PBR Maps", "Export"]
     y-axis "Duration (ms)" 0 --> 1100
-    bar [180, 950, 620, 410, 840, 380, 290]
+    bar [180, 950, 890, 450, 840, 380, 290]
 ```
 
 | Pipeline Stage | RGB-D Target (ms) | RGB-Only Target (ms) | Primary Compute Operations |
@@ -238,6 +238,7 @@ xychart-beta
 | `baking_textures` | 840 | 840 | Multi-view projective UV rasterization & angle-weighted seam blending |
 | `synthesizing_pbr` | 380 | 380 | Normal, metallic-roughness, ambient occlusion maps & window light extraction |
 | `exporting_artifacts` | 290 | 290 | GLB serialization, PLY writer, USDZ zip/USDA packaging, SVG floorplan, JSON |
+| **Total** | **2840** | **3980** | End-to-end 12-frame reconstruction wall-clock budget |
 
 ---
 
@@ -384,7 +385,7 @@ Each dataset ships 12 multi-view rendered RGB frames (`640x480` JPEG), exact met
 ## 9. Security, Validation, and Numerical Stability
 
 - **Path Traversal Prevention**: All artifact paths (`/api/sessions/{session_id}/artifacts/{filename}`) and dataset paths are resolved via `Path.resolve()` and verified with `is_relative_to(allowed_root)` before serving. Any `..`, null byte, or symlink escape returns HTTP `400` or `404`.
-- **Upload Guardrails**: Sessions enforce bounded frame counts (`1..60` frames), per-file size caps (`<= 20 MB`), MIME/header validation, and strict JSON schema checks on `manifest.json`.
+- **Upload Guardrails**: Sessions enforce bounded frame counts (`3..60` frames), per-file size caps (`<= 20 MB`), MIME/header validation, and strict JSON schema checks on `manifest.json`.
 - **Numerical Stability**: All pose matrices are checked for finite values (`np.all(np.isfinite(...))`) and valid rotation determinants (`det(R) ~ +1.0`). Zero-length segments, degenerate collinear walls, and division-by-zero normalizations are guarded explicitly; NaN/Inf values are never emitted in JSON or GLB buffers.
 - **Resource Lifecycle**: Temporary upload buffers are isolated per `session_id` under `backend/data/sessions/{session_id}/` and cleaned safely on failure without leaking open file handles.
 

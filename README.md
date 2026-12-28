@@ -18,7 +18,7 @@ RoomTwin 3D transforms multi-view room captures -- either metric RGB-D scans wit
   - Photo-to-3D camera frustum overlay blending original capture frames over the live WebGL2 render.
   - Server-validated 3D laser tape measure with corner snapping and metric uncertainty bounds.
   - Synchronized 2D interactive SVG floorplan and one-click GLB/PLY/USDZ/SVG/JSON export.
-- **Native Mobile Capture**: Flutter cross-platform scanner backed by native Swift ARKit LiDAR (`sceneDepth` / `smoothedSceneDepth`) and native Kotlin ARCore Depth (`DEPTH16` millimeter extraction and confidence filtering).
+- **Native Mobile Capture**: Flutter cross-platform scanner backed by native Swift ARKit LiDAR (`sceneDepth` / `smoothedSceneDepth`) and native Kotlin ARCore Depth (`acquireDepthImage16Bits` full 16-bit millimeter depth and `acquireRawDepthConfidenceImage` 8-bit confidence maps).
 - **Synthetic Benchmark Rooms**: Three deterministic multi-view benchmark datasets (`modern_living_room`, `l_shaped_kitchen`, `master_bedroom`) with real rendered RGB frames, depth buffers, poses, and exact ground-truth metric blueprints.
 
 ---

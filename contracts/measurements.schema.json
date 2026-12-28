@@ -179,6 +179,12 @@
       "minItems": 3,
       "maxItems": 3
     },
+    "PositiveVec3": {
+      "type": "array",
+      "items": { "type": "number", "exclusiveMinimum": 0 },
+      "minItems": 3,
+      "maxItems": 3
+    },
     "WallSegment": {
       "type": "object",
       "additionalProperties": false,
@@ -250,7 +256,7 @@
         "category": { "type": "string", "maxLength": 48 },
         "mesh_node_name": { "type": "string", "pattern": "^furniture_[a-z0-9_]+$" },
         "center_xyz": { "$ref": "#/$defs/Vec3" },
-        "dimensions_xyz": { "$ref": "#/$defs/Vec3" },
+        "dimensions_xyz": { "$ref": "#/$defs/PositiveVec3" },
         "yaw_rad": { "type": "number" },
         "confidence": { "type": "number", "minimum": 0.0, "maximum": 1.0 }
       }

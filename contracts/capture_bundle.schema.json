@@ -167,18 +167,18 @@
         },
         "rgb_filename": {
           "type": "string",
-          "pattern": "^[a-zA-Z0-9._-]{1,128}$"
+          "pattern": "^(?!.*\\.\\.)[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$"
         },
         "depth_filename": {
           "type": ["string", "null"],
-          "pattern": "^[a-zA-Z0-9._-]{1,128}$"
+          "pattern": "^(?!.*\\.\\.)[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$"
         },
         "confidence_filename": {
           "type": ["string", "null"],
-          "pattern": "^[a-zA-Z0-9._-]{1,128}$"
+          "pattern": "^(?!.*\\.\\.)[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$"
         },
         "depth_scale_m_per_unit": {
-          "type": "number",
+          "type": ["number", "null"],
           "exclusiveMinimum": 0,
           "default": 0.001
         },
