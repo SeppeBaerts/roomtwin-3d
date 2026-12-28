@@ -8,6 +8,7 @@ interface MobileSummaryCardProps {
   unitSystem: UnitSystem;
   hasPhotoFrames: boolean;
   onOpenDetails: () => void;
+  onOpenScaleCalibration?: () => void;
 }
 
 const MOBILE_MODES: Array<{ id: CameraMode; label: string }> = [
@@ -24,6 +25,7 @@ export function MobileSummaryCard({
   unitSystem,
   hasPhotoFrames,
   onOpenDetails,
+  onOpenScaleCalibration,
 }: MobileSummaryCardProps) {
   const areaText = measurements
     ? formatArea(measurements.summary.floor_area_m2, unitSystem)
@@ -31,9 +33,20 @@ export function MobileSummaryCard({
   const heightText = measurements
     ? formatLength(measurements.summary.ceiling_height_m, unitSystem)
     : '--';
+  const isUncalibrated = Boolean(measurements && measurements.scale_calibrated === false);
 
   return (
     <section className="mobile-summary-card" aria-label="Room summary and view modes">
+      {isUncalibrated ? (
+        <button
+          type="button"
+          className="mobile-uncalibrated-pill"
+          onClick={onOpenScaleCalibration ?? onOpenDetails}
+        >
+          Approx. scale {'\u00b7'} Calibrate
+        </button>
+      ) : null}
+
       <div className="mobile-summary-metrics">
         <button
           type="button"

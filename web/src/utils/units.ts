@@ -39,23 +39,23 @@ export function parseDistanceInputToMeters(rawValue: string, unit: UnitSystem): 
 
 export function formatArea(squareMeters: number, unit: UnitSystem): string {
   if (!Number.isFinite(squareMeters)) {
-    return unit === 'metric' ? '-- m2' : '-- ft2';
+    return unit === 'metric' ? '-- m\u00b2' : '-- ft\u00b2';
   }
   if (unit === 'metric') {
-    return `${squareMeters.toFixed(2)} m2`;
+    return `${squareMeters.toFixed(2)} m\u00b2`;
   }
-  return `${(squareMeters * SQM_TO_SQFT).toFixed(1)} ft2`;
+  return `${(squareMeters * SQM_TO_SQFT).toFixed(1)} ft\u00b2`;
 }
 
 export function formatVolume(cubicMeters: number, unit: UnitSystem): string {
   if (!Number.isFinite(cubicMeters)) {
-    return unit === 'metric' ? '-- m3' : '-- ft3';
+    return unit === 'metric' ? '-- m\u00b3' : '-- ft\u00b3';
   }
   if (unit === 'metric') {
-    return `${cubicMeters.toFixed(2)} m3`;
+    return `${cubicMeters.toFixed(2)} m\u00b3`;
   }
   const cuft = cubicMeters * CUM_TO_CUFT;
-  return `${Math.round(cuft).toLocaleString('en-US')} ft3`;
+  return `${Math.round(cuft).toLocaleString('en-US')} ft\u00b3`;
 }
 
 export function formatUncertainty(cm: number, unit: UnitSystem): string {

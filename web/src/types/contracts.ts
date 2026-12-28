@@ -322,6 +322,7 @@ export interface ViewerDebugState {
   glbLoaded: boolean;
   plyLoaded: boolean;
   webglError: string | null;
+  tourActive?: boolean;
 }
 
 export interface RoomTwinViewerHandle {
@@ -336,6 +337,8 @@ export interface RoomTwinViewerHandle {
   focusEntity: (nodeName: string) => void;
   setPhotoFrame: (frameId: string | null) => void;
   projectPoint: (point: Vec3) => { x: number; y: number; visible: boolean };
+  startGuidedTour?: () => void;
+  stopGuidedTour?: () => void;
 }
 
 declare global {

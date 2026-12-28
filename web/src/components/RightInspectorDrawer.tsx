@@ -28,6 +28,7 @@ interface RightInspectorDrawerProps {
   sessionTitle?: string;
   qualityMetrics: QualityMetrics | null | undefined;
   unitSystem: UnitSystem;
+  onUnitSystemChange: (unit: UnitSystem) => void;
   selectedEntity: string | null;
   onSelectEntity: (nodeName: string) => void;
   renderMode: RenderMode;
@@ -75,6 +76,14 @@ function buildAndroidSceneViewerUrl(glbUrl: string, title: string): string {
   return `https://arvr.google.com/scene-viewer/1.0?file=${encodedFile}&mode=ar_preferred&title=${encodedTitle}`;
 }
 
+function detectPreferredArPlatform(): 'ios' | 'android' | 'desktop' {
+  if (typeof navigator === 'undefined') return 'desktop';
+  const ua = navigator.userAgent || '';
+  if (/Android/i.test(ua)) return 'android';
+  if (/iPhone|iPad|iPod/i.test(ua)) return 'ios';
+  return 'desktop';
+}
+
 export function RightInspectorDrawer({
   open,
   onClose,
@@ -84,6 +93,7 @@ export function RightInspectorDrawer({
   sessionTitle,
   qualityMetrics,
   unitSystem,
+  onUnitSystemChange,
   selectedEntity,
   onSelectEntity,
   renderMode,
@@ -119,6 +129,7 @@ export function RightInspectorDrawer({
   const sceneViewerHref = glbHref
     ? buildAndroidSceneViewerUrl(glbHref, sessionTitle ?? 'RoomTwin 3D')
     : null;
+  const arPlatform = detectPreferredArPlatform();
 
   return (
     <aside className="studio-drawer studio-drawer-right" aria-label="Room metrics and lighting">
@@ -136,18 +147,45 @@ export function RightInspectorDrawer({
 
       {summary && accuracy ? (
         <section className="panel-section calm-metrics-section" aria-label="Room metrics summary">
-          <div className="calm-metric-row">
-            <span className="metric-label">Floor Area</span>
-            <span className="metric-hero">{formatArea(summary.floor_area_m2, unitSystem)}</span>
+          <div className="mobile-only-block">
+            <div className="section-row-between">
+              <span className="section-label">Units</span>
+              <div className="calm-pill-group" role="group" aria-label="Mobile measurement units">
+                <button
+                  type="button"
+                  aria-pressed={unitSystem === 'metric'}
+                  className={`calm-pill-btn calm-pill-sm mobile-unit-btn ${unitSystem === 'metric' ? 'is-active' : ''}`}
+                  onClick={() => onUnitSystemChange('metric')}
+                >
+                  Metric m
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={unitSystem === 'imperial'}
+                  className={`calm-pill-btn calm-pill-sm mobile-unit-btn ${unitSystem === 'imperial' ? 'is-active' : ''}`}
+                  onClick={() => onUnitSystemChange('imperial')}
+                >
+                  Imperial ft
+                </button>
+              </div>
+            </div>
           </div>
-          <div className="calm-metric-row">
-            <span className="metric-label">Ceiling</span>
-            <span className="metric-hero">{formatLength(summary.ceiling_height_m, unitSystem)}</span>
+
+          <div className="calm-metrics-grid-3">
+            <div className="calm-metric-cell">
+              <span className="metric-label">Floor Area</span>
+              <span className="metric-hero-sm">{formatArea(summary.floor_area_m2, unitSystem)}</span>
+            </div>
+            <div className="calm-metric-cell">
+              <span className="metric-label">Ceiling</span>
+              <span className="metric-hero-sm">{formatLength(summary.ceiling_height_m, unitSystem)}</span>
+            </div>
+            <div className="calm-metric-cell">
+              <span className="metric-label">Volume</span>
+              <span className="metric-hero-sm">{formatVolume(summary.volume_m3, unitSystem)}</span>
+            </div>
           </div>
-          <div className="calm-metric-row">
-            <span className="metric-label">Volume</span>
-            <span className="metric-hero">{formatVolume(summary.volume_m3, unitSystem)}</span>
-          </div>
+
           <div className="calm-metric-subgrid">
             <div>
               <span className="metric-label">Perimeter</span>
@@ -161,40 +199,43 @@ export function RightInspectorDrawer({
             </div>
           </div>
 
-          <div className="quick-mood-block">
-            <span className="section-label">Lighting Mood</span>
-            <div className="calm-pill-group full-width" role="group" aria-label="Quick lighting mood">
-              {LIGHTING_PRESETS.slice(0, 3).map((p) => (
-                <button
-                  key={p.id}
-                  type="button"
-                  aria-pressed={lighting === p.id}
-                  className={`calm-pill-btn calm-pill-sm ${lighting === p.id ? 'is-active' : ''}`}
-                  onClick={() => onLightingChange(p.id)}
-                >
-                  {p.label}
-                </button>
-              ))}
-            </div>
-          </div>
-
           {usdzHref || sceneViewerHref ? (
-            <div className="ar-links-row">
-              {usdzHref ? (
-                <a rel="ar" href={usdzHref} className="btn-secondary btn-sm ar-link-btn">
-                  View in AR (iOS)
-                </a>
-              ) : null}
-              {sceneViewerHref ? (
-                <a
-                  href={sceneViewerHref}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="btn-secondary btn-sm ar-link-btn"
-                >
-                  View in AR (Android)
-                </a>
-              ) : null}
+            <div className="ar-links-stack">
+              {arPlatform === 'android' && sceneViewerHref ? (
+                <>
+                  <a
+                    href={sceneViewerHref}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="btn-primary btn-sm ar-link-btn full-width"
+                  >
+                    View in AR (Android)
+                  </a>
+                  {usdzHref ? (
+                    <a rel="ar" href={usdzHref} className="btn-secondary btn-sm ar-link-btn full-width">
+                      View in AR (iOS)
+                    </a>
+                  ) : null}
+                </>
+              ) : (
+                <>
+                  {usdzHref ? (
+                    <a rel="ar" href={usdzHref} className="btn-primary btn-sm ar-link-btn full-width">
+                      View in AR (iOS)
+                    </a>
+                  ) : null}
+                  {sceneViewerHref ? (
+                    <a
+                      href={sceneViewerHref}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="btn-secondary btn-sm ar-link-btn full-width"
+                    >
+                      View in AR (Android)
+                    </a>
+                  ) : null}
+                </>
+              )}
             </div>
           ) : null}
         </section>

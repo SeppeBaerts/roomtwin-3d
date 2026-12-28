@@ -185,7 +185,11 @@ export function TopStudioBar({
           </div>
         ) : null}
 
-        <div className="calm-pill-group unit-toggle" role="group" aria-label="Measurement units">
+        <div
+          className="calm-pill-group unit-toggle desktop-only-control"
+          role="group"
+          aria-label="Measurement units"
+        >
           <button
             type="button"
             aria-pressed={unitSystem === 'metric'}

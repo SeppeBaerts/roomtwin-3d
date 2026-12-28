@@ -518,3 +518,269 @@ export function polygonBoundsXZ(polygon: readonly Vec2[]): {
     centerZ: (minZ + maxZ) * 0.5,
   };
 }
+
+export interface HeroViewpoint {
+  id: string;
+  label: string;
+  position: Vec3;
+  lookTarget: Vec3;
+  score: number;
+}
+
+/**
+ * Signed distance in XZ from point (x, z) to a furniture item's oriented bounding box.
+ * Positive outside, negative inside.
+ */
+export function distanceToFurnitureFootprintXZ(
+  x: number,
+  z: number,
+  item: { center_xyz: Vec3; dimensions_xyz: Vec3; yaw_rad: number },
+): number {
+  const dx = x - item.center_xyz[0];
+  const dz = z - item.center_xyz[2];
+  const cos = Math.cos(item.yaw_rad);
+  const sin = Math.sin(item.yaw_rad);
+  // Rotate world delta into furniture local frame (inverse of R_y(+yaw))
+  const localX = dx * cos - dz * sin;
+  const localZ = dx * sin + dz * cos;
+  const hx = item.dimensions_xyz[0] * 0.5;
+  const hz = item.dimensions_xyz[2] * 0.5;
+  const ox = Math.abs(localX) - hx;
+  const oz = Math.abs(localZ) - hz;
+  if (ox <= 0 && oz <= 0) {
+    return Math.max(ox, oz);
+  }
+  return Math.hypot(Math.max(0, ox), Math.max(0, oz));
+}
+
+function minFurnitureClearanceXZ(
+  x: number,
+  z: number,
+  furniture: RoomMeasurements['furniture'],
+): number {
+  if (furniture.length === 0) return 10;
+  let minD = Infinity;
+  for (const item of furniture) {
+    const d = distanceToFurnitureFootprintXZ(x, z, item);
+    if (d < minD) minD = d;
+  }
+  return minD;
+}
+
+function computeRoomFocalPoint(measurements: RoomMeasurements): Vec3 {
+  const bounds = polygonBoundsXZ(measurements.floor_polygon_xz);
+  const seed = findInteriorSeedXZ(measurements.floor_polygon_xz);
+  const ceilH = measurements.summary.ceiling_height_m || 2.8;
+
+  // Prefer hero seating / island / bed as focal anchor
+  const focalKeywords = ['sofa', 'sectional', 'island', 'bed', 'coffee', 'dining', 'table'];
+  let focalX = seed[0];
+  let focalZ = seed[1];
+  let focalY = Math.min(1.15, ceilH * 0.42);
+
+  const primaryFurniture = measurements.furniture.find((item) => {
+    const text = `${item.label} ${item.category} ${item.object_id}`.toLowerCase();
+    return focalKeywords.some((kw) => text.includes(kw));
+  });
+
+  if (primaryFurniture) {
+    focalX = seed[0] * 0.45 + primaryFurniture.center_xyz[0] * 0.55;
+    focalZ = seed[1] * 0.45 + primaryFurniture.center_xyz[2] * 0.55;
+    focalY = Math.max(0.75, Math.min(1.35, primaryFurniture.center_xyz[1] + 0.35));
+  }
+
+  // Pull slightly toward primary sunlit window if present
+  const primaryWindow = measurements.openings.find((o) => o.opening_type === 'window');
+  if (primaryWindow) {
+    focalX = focalX * 0.78 + primaryWindow.center_xyz[0] * 0.22;
+    focalZ = focalZ * 0.78 + primaryWindow.center_xyz[2] * 0.22;
+    focalY = focalY * 0.75 + Math.min(1.4, primaryWindow.center_xyz[1]) * 0.25;
+  }
+
+  // Keep focal point reasonably within room bounds
+  focalX = Math.max(bounds.minX + 0.4, Math.min(bounds.maxX - 0.4, focalX));
+  focalZ = Math.max(bounds.minZ + 0.4, Math.min(bounds.maxZ - 0.4, focalZ));
+
+  return [focalX, focalY, focalZ];
+}
+
+/**
+ * Selects up to 4 collision-checked, obstacle-aware hero FPV viewpoints (1.58 m eye height).
+ * Index 0 is the optimal initial Walkthrough spawn; all viewpoints drive the Guided Room Tour.
+ */
+export function computeHeroFpvViewpoints(
+  measurements: RoomMeasurements | null,
+  eyeHeightM = 1.58,
+): HeroViewpoint[] {
+  if (!measurements || measurements.floor_polygon_xz.length < 3) {
+    return [
+      {
+        id: 'hero_default',
+        label: 'Main View',
+        position: [0, eyeHeightM, 1.4],
+        lookTarget: [0, 1.15, -1.0],
+        score: 1,
+      },
+    ];
+  }
+
+  const polygon = measurements.floor_polygon_xz;
+  const bounds = polygonBoundsXZ(polygon);
+  const furniture = measurements.furniture;
+  const focal = computeRoomFocalPoint(measurements);
+  const primaryWindow = measurements.openings.find((o) => o.opening_type === 'window');
+
+  const rawCandidates: Vec2[] = [];
+
+  // 1. Inset interior corners (0.88 m and 1.15 m inward along bisector toward room center)
+  for (const [vx, vz] of polygon) {
+    const toCenterX = focal[0] - vx;
+    const toCenterZ = focal[2] - vz;
+    const len = Math.hypot(toCenterX, toCenterZ) || 1;
+    const ux = toCenterX / len;
+    const uz = toCenterZ / len;
+    rawCandidates.push([vx + ux * 0.88, vz + uz * 0.88]);
+    rawCandidates.push([vx + ux * 1.15, vz + uz * 1.15]);
+  }
+
+  // 2. Regular interior grid candidates for L-shaped or furniture-dense rooms
+  const gridSteps = 6;
+  for (let ix = 1; ix < gridSteps; ix++) {
+    for (let iz = 1; iz < gridSteps; iz++) {
+      const gx = bounds.minX + (bounds.width * ix) / gridSteps;
+      const gz = bounds.minZ + (bounds.depth * iz) / gridSteps;
+      rawCandidates.push([gx, gz]);
+    }
+  }
+
+  const evaluateCandidates = (minWallMargin: number, minFurnClearance: number): HeroViewpoint[] => {
+    const scored: HeroViewpoint[] = [];
+    for (let i = 0; i < rawCandidates.length; i++) {
+      const [cx, cz] = rawCandidates[i];
+      if (!isPointInPolygonXZ(cx, cz, polygon)) continue;
+      const edgeDist = distanceToPolygonEdges(cx, cz, polygon).dist;
+      if (edgeDist < minWallMargin) continue;
+
+      const furnClear = minFurnitureClearanceXZ(cx, cz, furniture);
+      if (furnClear < minFurnClearance) continue;
+
+      const dx = focal[0] - cx;
+      const dz = focal[2] - cz;
+      const distToFocal = Math.hypot(dx, dz);
+      if (distToFocal < 0.75) continue;
+
+      // Sightline ray-march: heavily penalize tall obstacles blocking immediate foreground (<1.5m)
+      let sightlinePenalty = 0;
+      const samples = 8;
+      for (let s = 1; s <= samples; s++) {
+        const frac = s / (samples + 1);
+        const sx = cx + dx * frac;
+        const sz = cz + dz * frac;
+        const segDist = distToFocal * frac;
+        if (!isPointInPolygonXZ(sx, sz, polygon)) {
+          // Sightline cuts across an L-shaped exterior wall corner
+          sightlinePenalty += 5.0;
+        }
+        for (const item of furniture) {
+          const itemTop = item.center_xyz[1] + item.dimensions_xyz[1] * 0.5;
+          if (itemTop > 1.05) {
+            const d = distanceToFurnitureFootprintXZ(sx, sz, item);
+            if (d < 0.2) {
+              sightlinePenalty += segDist < 1.5 ? 4.5 : 1.5;
+            }
+          }
+        }
+      }
+
+      // Prefer wide diagonal views across the room (2.0 m - 5.2 m)
+      const diagScore = Math.min(distToFocal, 4.8) * 1.15;
+      // Prefer generous breathing room around the camera
+      const clearScore = Math.min(furnClear, 1.8) * 1.4 + Math.min(edgeDist, 1.2) * 0.6;
+      // Bonus when looking broadly toward the sunlit window
+      let windowBonus = 0;
+      if (primaryWindow) {
+        const wx = primaryWindow.center_xyz[0] - cx;
+        const wz = primaryWindow.center_xyz[2] - cz;
+        const wLen = Math.hypot(wx, wz) || 1;
+        const align = (dx * wx + dz * wz) / (distToFocal * wLen);
+        if (align > 0.2) {
+          windowBonus = align * 1.4;
+        }
+      }
+
+      const score = diagScore + clearScore + windowBonus - sightlinePenalty;
+      scored.push({
+        id: `hero_vp_${i}`,
+        label: `View ${scored.length + 1}`,
+        position: [cx, eyeHeightM, cz],
+        lookTarget: [focal[0], focal[1], focal[2]],
+        score,
+      });
+    }
+    scored.sort((a, b) => b.score - a.score);
+    return scored;
+  };
+
+  // Strict tier first (>=0.65m wall, >=0.55m furniture), then graceful relaxations
+  let pool = evaluateCandidates(0.65, 0.55);
+  if (pool.length === 0) {
+    pool = evaluateCandidates(0.45, 0.35);
+  }
+  if (pool.length === 0) {
+    pool = evaluateCandidates(0.28, 0.15);
+  }
+  if (pool.length === 0) {
+    const seed = findInteriorSeedXZ(polygon);
+    const safe = clampPointInsidePolygonXZ(seed[0], seed[1], polygon, 0.28);
+    return [
+      {
+        id: 'hero_fallback',
+        label: 'Room Center',
+        position: [safe[0], eyeHeightM, safe[1]],
+        lookTarget: [focal[0], focal[1], focal[2]],
+        score: 0,
+      },
+    ];
+  }
+
+  // Pick up to 4 spatially distinct hero viewpoints (>=1.35 m apart)
+  const selected: HeroViewpoint[] = [];
+  const minSep = 1.35;
+  for (const vp of pool) {
+    const tooClose = selected.some(
+      (s) => Math.hypot(vp.position[0] - s.position[0], vp.position[2] - s.position[2]) < minSep,
+    );
+    if (!tooClose) {
+      selected.push({
+        ...vp,
+        id: `hero_${selected.length}`,
+        label: `Corner ${selected.length + 1}`,
+      });
+    }
+    if (selected.length >= 4) break;
+  }
+
+  return selected;
+}
+
+/**
+ * Clamps projected 2D overlay coordinates strictly inside viewport padding so
+ * floating wall/measurement pills never clip off screen edges.
+ */
+export function clampProjectedLabel(
+  x: number,
+  y: number,
+  viewportWidth: number,
+  viewportHeight: number,
+  padX = 48,
+  padY = 24,
+): { x: number; y: number } {
+  const safeW = Math.max(1, viewportWidth);
+  const safeH = Math.max(1, viewportHeight);
+  const effPadX = Math.min(Math.max(20, padX), safeW * 0.45);
+  const effPadY = Math.min(Math.max(20, padY), safeH * 0.45);
+  return {
+    x: Math.max(effPadX, Math.min(safeW - effPadX, x)),
+    y: Math.max(effPadY, Math.min(safeH - effPadY, y)),
+  };
+}

@@ -30,11 +30,15 @@ describe('unit formatting utilities', () => {
   });
 
   it('formats area, volume, delta, and uncertainty bounds', () => {
-    expect(formatArea(22.68, 'metric')).toBe('22.68 m2');
-    expect(formatArea(22.68, 'imperial')).toBe('244.1 ft2');
+    expect(formatArea(22.68, 'metric')).toBe('22.68 m\u00b2');
+    expect(formatArea(22.68, 'imperial')).toBe('244.1 ft\u00b2');
+    expect(formatArea(Number.NaN, 'metric')).toBe('-- m\u00b2');
+    expect(formatArea(Number.NaN, 'imperial')).toBe('-- ft\u00b2');
 
-    expect(formatVolume(63.5, 'metric')).toBe('63.50 m3');
-    expect(formatVolume(63.5, 'imperial')).toBe('2,242 ft3');
+    expect(formatVolume(63.5, 'metric')).toBe('63.50 m\u00b3');
+    expect(formatVolume(63.5, 'imperial')).toBe('2,242 ft\u00b3');
+    expect(formatVolume(Number.NaN, 'metric')).toBe('-- m\u00b3');
+    expect(formatVolume(Number.NaN, 'imperial')).toBe('-- ft\u00b3');
 
     expect(formatUncertainty(1.5, 'metric')).toBe('+/- 1.5 cm');
     expect(formatUncertainty(2.54, 'imperial')).toBe('+/- 1.00 in');
