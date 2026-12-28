@@ -1,5 +1,7 @@
 import * as THREE from 'three';
 import type {
+  FurnitureObject,
+  LightingAtmosphere,
   MeasurementAnnotation,
   RoomMeasurements,
   Vec2,
@@ -60,6 +62,41 @@ export function computeMatchedVerticalFovDeg(
   const photoAspect = width / height;
   if (viewportAspect > photoAspect) {
     // Viewport is wider than photo: cover preserves horizontal FOV and crops top/bottom.
+    const halfTanH = width / (2 * fx);
+    const halfTanV = halfTanH / viewportAspect;
+    const deg = (2 * Math.atan(halfTanV) * 180) / Math.PI;
+    return Math.min(120, Math.max(15, deg));
+  }
+  return computeVerticalFovDeg(fy, height);
+}
+
+/**
+ * Matches Three.js vertical FOV to an overlaid photograph rendered with `object-fit: contain`
+ * inside a viewport of arbitrary aspect ratio (`viewportWidth / viewportHeight`).
+ * On portrait phones showing landscape 4:3 shots, preserves horizontal FOV so left/right edges align.
+ */
+export function computeContainedVerticalFovDeg(
+  intrinsics: { width: number; height: number; fx: number; fy: number },
+  viewportAspect: number,
+): number {
+  const { width, height, fx, fy } = intrinsics;
+  if (
+    !Number.isFinite(width) ||
+    !Number.isFinite(height) ||
+    !Number.isFinite(fx) ||
+    !Number.isFinite(fy) ||
+    !Number.isFinite(viewportAspect) ||
+    width <= 0 ||
+    height <= 0 ||
+    fx <= 0 ||
+    fy <= 0 ||
+    viewportAspect <= 0
+  ) {
+    return computeVerticalFovDeg(fy, height);
+  }
+  const photoAspect = width / height;
+  if (viewportAspect < photoAspect) {
+    // Viewport is narrower than photo: contain preserves horizontal FOV and letterboxes top/bottom.
     const halfTanH = width / (2 * fx);
     const halfTanV = halfTanH / viewportAspect;
     const deg = (2 * Math.atan(halfTanV) * 180) / Math.PI;
@@ -653,7 +690,20 @@ export function computeHeroFpvViewpoints(
     }
   }
 
-  const evaluateCandidates = (minWallMargin: number, minFurnClearance: number): HeroViewpoint[] => {
+  const islandItems = furniture.filter((item) => {
+    const text = `${item.label} ${item.category} ${item.object_id}`.toLowerCase();
+    return text.includes('island');
+  });
+  const cabinetItems = furniture.filter((item) => {
+    const text = `${item.label} ${item.category} ${item.object_id}`.toLowerCase();
+    return text.includes('cabinet') || text.includes('counter') || text.includes('fridge') || text.includes('range') || text.includes('stove');
+  });
+
+  const evaluateCandidates = (
+    minWallMargin: number,
+    minFurnClearance: number,
+    minIslandClearance: number,
+  ): HeroViewpoint[] => {
     const scored: HeroViewpoint[] = [];
     for (let i = 0; i < rawCandidates.length; i++) {
       const [cx, cz] = rawCandidates[i];
@@ -663,6 +713,11 @@ export function computeHeroFpvViewpoints(
 
       const furnClear = minFurnitureClearanceXZ(cx, cz, furniture);
       if (furnClear < minFurnClearance) continue;
+
+      if (islandItems.length > 0) {
+        const islandClear = minFurnitureClearanceXZ(cx, cz, islandItems);
+        if (islandClear < minIslandClearance) continue;
+      }
 
       const dx = focal[0] - cx;
       const dz = focal[2] - cz;
@@ -708,7 +763,29 @@ export function computeHeroFpvViewpoints(
         }
       }
 
-      const score = diagScore + clearScore + windowBonus - sightlinePenalty;
+      // Bonus for island kitchens when camera frames both island and cabinets/appliances cleanly
+      let kitchenCompositionBonus = 0;
+      if (islandItems.length > 0 && cabinetItems.length > 0) {
+        const isl = islandItems[0];
+        const ix = isl.center_xyz[0] - cx;
+        const iz = isl.center_xyz[2] - cz;
+        const iLen = Math.hypot(ix, iz) || 1;
+        const islAlign = (dx * ix + dz * iz) / (distToFocal * iLen);
+        if (islAlign > 0.35 && iLen >= 0.95 && iLen <= 4.6) {
+          const framedCabinet = cabinetItems.some((cab) => {
+            const bx = cab.center_xyz[0] - cx;
+            const bz = cab.center_xyz[2] - cz;
+            const bLen = Math.hypot(bx, bz) || 1;
+            const bAlign = (dx * bx + dz * bz) / (distToFocal * bLen);
+            return bAlign > 0.45 && bLen >= 1.2;
+          });
+          if (framedCabinet) {
+            kitchenCompositionBonus = 1.65;
+          }
+        }
+      }
+
+      const score = diagScore + clearScore + windowBonus + kitchenCompositionBonus - sightlinePenalty;
       scored.push({
         id: `hero_vp_${i}`,
         label: `View ${scored.length + 1}`,
@@ -721,13 +798,16 @@ export function computeHeroFpvViewpoints(
     return scored;
   };
 
-  // Strict tier first (>=0.65m wall, >=0.55m furniture), then graceful relaxations
-  let pool = evaluateCandidates(0.65, 0.55);
+  // Strict tier first (>=0.65m wall, >=0.55m furniture, >=0.95m island), then graceful relaxations
+  let pool = evaluateCandidates(0.65, 0.55, 0.95);
   if (pool.length === 0) {
-    pool = evaluateCandidates(0.45, 0.35);
+    pool = evaluateCandidates(0.55, 0.5, 0.95);
   }
   if (pool.length === 0) {
-    pool = evaluateCandidates(0.28, 0.15);
+    pool = evaluateCandidates(0.45, 0.35, 0.72);
+  }
+  if (pool.length === 0) {
+    pool = evaluateCandidates(0.28, 0.15, 0.35);
   }
   if (pool.length === 0) {
     const seed = findInteriorSeedXZ(polygon);
@@ -784,3 +864,314 @@ export function clampProjectedLabel(
     y: Math.max(effPadY, Math.min(safeH - effPadY, y)),
   };
 }
+
+export interface WindowSkyPreset {
+  emissiveHex: number;
+  emissiveIntensity: number;
+  colorHex: number;
+}
+
+/**
+ * Returns emissive color & intensity for exterior window sky planes matching each lighting mood.
+ */
+export function getWindowSkyPreset(lighting: LightingAtmosphere): WindowSkyPreset {
+  switch (lighting) {
+    case 'golden_hour':
+      return { emissiveHex: 0xffbc7d, emissiveIntensity: 1.15, colorHex: 0xffcfa1 };
+    case 'evening_warm':
+      return { emissiveHex: 0x22304c, emissiveIntensity: 0.35, colorHex: 0x1b2740 };
+    case 'studio_neutral':
+      return { emissiveHex: 0xedf0f4, emissiveIntensity: 0.75, colorHex: 0xf4f6f9 };
+    case 'daylight':
+    default:
+      return { emissiveHex: 0xd8ecff, emissiveIntensity: 0.95, colorHex: 0xdceeff };
+  }
+}
+
+/**
+ * Returns true when a camera is looking at the outside/back face of a wall in dollhouse mode:
+ * dot(wall.inward_normal, cam_to_wall) > 0.
+ */
+export function isWallCutawayFacing(
+  wall: { start_xz: Vec2; end_xz: Vec2; inward_normal: Vec3 },
+  camPos: Vec3,
+): boolean {
+  const mx = (wall.start_xz[0] + wall.end_xz[0]) * 0.5;
+  const mz = (wall.start_xz[1] + wall.end_xz[1]) * 0.5;
+  const camToWallX = mx - camPos[0];
+  const camToWallZ = mz - camPos[2];
+  return camToWallX * wall.inward_normal[0] + camToWallZ * wall.inward_normal[2] > 0;
+}
+
+export interface AABB3D {
+  minX: number;
+  minY: number;
+  minZ: number;
+  maxX: number;
+  maxY: number;
+  maxZ: number;
+}
+
+/**
+ * Slab-method 3D segment vs axis-aligned bounding box intersection test.
+ */
+export function segmentIntersectsAABB(
+  start: Vec3,
+  end: Vec3,
+  box: AABB3D,
+  padding = 0.06,
+): boolean {
+  const minX = box.minX - padding;
+  const minY = box.minY - padding;
+  const minZ = box.minZ - padding;
+  const maxX = box.maxX + padding;
+  const maxY = box.maxY + padding;
+  const maxZ = box.maxZ + padding;
+
+  let tMin = 0;
+  let tMax = 1;
+
+  const axes: Array<[number, number, number, number]> = [
+    [start[0], end[0] - start[0], minX, maxX],
+    [start[1], end[1] - start[1], minY, maxY],
+    [start[2], end[2] - start[2], minZ, maxZ],
+  ];
+
+  for (const [orig, dir, bMin, bMax] of axes) {
+    if (Math.abs(dir) < 1e-8) {
+      if (orig < bMin || orig > bMax) return false;
+    } else {
+      let t1 = (bMin - orig) / dir;
+      let t2 = (bMax - orig) / dir;
+      if (t1 > t2) {
+        const tmp = t1;
+        t1 = t2;
+        t2 = tmp;
+      }
+      tMin = Math.max(tMin, t1);
+      tMax = Math.min(tMax, t2);
+      if (tMin > tMax) return false;
+    }
+  }
+  return true;
+}
+
+function furnitureToWorldAABB(item: FurnitureObject): AABB3D {
+  const [cx, cy, cz] = item.center_xyz;
+  const [wx, wy, wz] = item.dimensions_xyz;
+  const cos = Math.abs(Math.cos(item.yaw_rad));
+  const sin = Math.abs(Math.sin(item.yaw_rad));
+  const hx = (wx * cos + wz * sin) * 0.5;
+  const hz = (wx * sin + wz * cos) * 0.5;
+  const hy = wy * 0.5;
+  return {
+    minX: cx - hx,
+    minY: cy - hy,
+    minZ: cz - hz,
+    maxX: cx + hx,
+    maxY: cy + hy,
+    maxZ: cz + hz,
+  };
+}
+
+export interface FocusCameraResult {
+  camPos: Vec3;
+  lookTarget: Vec3;
+  occluded: boolean;
+  candidateIndex: number;
+}
+
+/**
+ * Tests 8 candidate camera positions evenly spaced around the target entity AABB,
+ * preferring the interior room-center side at y = max(1.65, objMaxY + 0.65) and avoiding
+ * any line-of-sight intersection with other furniture AABBs.
+ */
+export function computeFocusCameraPosition(
+  targetBox: AABB3D,
+  targetNodeName: string,
+  measurements: RoomMeasurements | null,
+): FocusCameraResult {
+  const center: Vec3 = [
+    (targetBox.minX + targetBox.maxX) * 0.5,
+    (targetBox.minY + targetBox.maxY) * 0.5,
+    (targetBox.minZ + targetBox.maxZ) * 0.5,
+  ];
+  const sizeX = targetBox.maxX - targetBox.minX;
+  const sizeY = targetBox.maxY - targetBox.minY;
+  const sizeZ = targetBox.maxZ - targetBox.minZ;
+  const maxDim = Math.max(sizeX, sizeY, sizeZ, 1.0);
+  const offsetDist = maxDim * 1.15 + 1.05;
+  const camY = Math.max(1.65, targetBox.maxY + 0.65);
+
+  const polygon = measurements?.floor_polygon_xz ?? [];
+  const roomSeed = polygon.length >= 3 ? findInteriorSeedXZ(polygon) : ([0, 0] as Vec2);
+  const toSeedX = roomSeed[0] - center[0];
+  const toSeedZ = roomSeed[1] - center[2];
+  const toSeedLen = Math.hypot(toSeedX, toSeedZ);
+  const prefDirX = toSeedLen > 1e-4 ? toSeedX / toSeedLen : 0;
+  const prefDirZ = toSeedLen > 1e-4 ? toSeedZ / toSeedLen : 1;
+
+  const otherFurniture = (measurements?.furniture ?? []).filter(
+    (item) => item.mesh_node_name !== targetNodeName && item.object_id !== targetNodeName,
+  );
+  const obstacleBoxes = otherFurniture.map((item) => furnitureToWorldAABB(item));
+
+  let best: FocusCameraResult = {
+    camPos: [center[0] + prefDirX * offsetDist, camY, center[2] + prefDirZ * offsetDist],
+    lookTarget: center,
+    occluded: false,
+    candidateIndex: 0,
+  };
+  let bestScore = -Infinity;
+
+  const count = 8;
+  for (let i = 0; i < count; i++) {
+    const angle = (i * Math.PI * 2) / count;
+    const dx = Math.cos(angle);
+    const dz = Math.sin(angle);
+    const camPos: Vec3 = [center[0] + dx * offsetDist, camY, center[2] + dz * offsetDist];
+
+    let occluderCount = 0;
+    for (const obs of obstacleBoxes) {
+      if (segmentIntersectsAABB(camPos, center, obs, 0.08)) {
+        occluderCount += 1;
+      }
+    }
+    const occluded = occluderCount > 0;
+
+    // Prefer interior room-center side
+    const roomCenterDot = dx * prefDirX + dz * prefDirZ;
+    // Slight preference for camera sitting inside room polygon (or well clear of other furniture)
+    const insideBonus = polygon.length >= 3 && isPointInPolygonXZ(camPos[0], camPos[2], polygon) ? 1.5 : 0;
+    const furnClear = minFurnitureClearanceXZ(camPos[0], camPos[2], otherFurniture);
+    const clearBonus = Math.min(furnClear, 1.2) * 0.8;
+    // Slight bonus for diagonal 3/4 angles over flat head-on
+    const diagBonus = Math.abs(dx) > 0.3 && Math.abs(dz) > 0.3 ? 0.35 : 0;
+
+    const score =
+      (occluded ? -100 * occluderCount : 0) +
+      roomCenterDot * 3.0 +
+      insideBonus +
+      clearBonus +
+      diagBonus;
+
+    if (score > bestScore) {
+      bestScore = score;
+      best = { camPos, lookTarget: center, occluded, candidateIndex: i };
+    }
+  }
+
+  return best;
+}
+
+export interface NearestClearanceResult {
+  distanceM: number;
+  targetLabel: string;
+  targetKind: 'furniture' | 'wall';
+}
+
+function sampleFurniturePerimeterXZ(item: FurnitureObject): Vec2[] {
+  const [cx, , cz] = item.center_xyz;
+  const [wx, , wz] = item.dimensions_xyz;
+  const hx = wx * 0.5;
+  const hz = wz * 0.5;
+  const cos = Math.cos(item.yaw_rad);
+  const sin = Math.sin(item.yaw_rad);
+  const localPts: Vec2[] = [
+    [-hx, -hz],
+    [0, -hz],
+    [hx, -hz],
+    [hx, 0],
+    [hx, hz],
+    [0, hz],
+    [-hx, hz],
+    [-hx, 0],
+  ];
+  return localPts.map(([lx, lz]) => [cx + lx * cos + lz * sin, cz - lx * sin + lz * cos]);
+}
+
+function cleanWallLabel(label: string | undefined, wallId: string): string {
+  const trimmed = label?.trim();
+  if (trimmed) {
+    const stripped = trimmed.replace(/\s+\d+$/, '').trim();
+    if (stripped.length > 0 && /^(north|south|east|west|front|back|left|right|inner|outer|alcove)\b/i.test(stripped)) {
+      return stripped;
+    }
+    return trimmed;
+  }
+  const m = wallId.match(/^wall_(\d+)$/i);
+  return m ? `Wall ${Number(m[1]) + 1}` : wallId;
+}
+
+/**
+ * Computes the nearest horizontal clearance distance from a selected furniture piece
+ * to the closest adjacent furniture piece or non-flush wall.
+ */
+export function computeNearestClearance(
+  target: FurnitureObject,
+  measurements: RoomMeasurements,
+): NearestClearanceResult | null {
+  const targetPts = sampleFurniturePerimeterXZ(target);
+  const candidates: NearestClearanceResult[] = [];
+
+  for (const other of measurements.furniture) {
+    if (other.object_id === target.object_id || other.mesh_node_name === target.mesh_node_name) {
+      continue;
+    }
+    let minDist = Infinity;
+    for (const [px, pz] of targetPts) {
+      const d = distanceToFurnitureFootprintXZ(px, pz, other);
+      if (d < minDist) minDist = d;
+    }
+    for (const [px, pz] of sampleFurniturePerimeterXZ(other)) {
+      const d = distanceToFurnitureFootprintXZ(px, pz, target);
+      if (d < minDist) minDist = d;
+    }
+    candidates.push({
+      distanceM: Math.max(0, minDist),
+      targetLabel: other.label,
+      targetKind: 'furniture',
+    });
+  }
+
+  for (const wall of measurements.walls) {
+    let minDist = Infinity;
+    for (const [px, pz] of targetPts) {
+      const res = nearestPointOnSegmentXZ(px, pz, wall.start_xz, wall.end_xz);
+      const d = Math.sqrt(res.distSq);
+      if (d < minDist) minDist = d;
+    }
+    candidates.push({
+      distanceM: Math.max(0, minDist),
+      targetLabel: cleanWallLabel(wall.label, wall.wall_id),
+      targetKind: 'wall',
+    });
+  }
+
+  if (candidates.length === 0) return null;
+
+  // Prefer the closest adjacent piece/wall with non-trivial clearance (>= 0.02 m)
+  // so furniture pushed flush against its backing wall reports clearance to the nearest walkable obstacle.
+  const meaningful = candidates.filter((c) => c.distanceM >= 0.02);
+  const pool = meaningful.length > 0 ? meaningful : candidates;
+  pool.sort((a, b) => a.distanceM - b.distanceM);
+  return pool[0];
+}
+
+/**
+ * Returns whether a furniture label should render inside its 2D floorplan box at the given scale,
+ * hiding narrow boxes (< 42px rendered width) so labels never truncate awkwardly to "stora.".
+ */
+export function shouldShowFloorplanLabel(
+  widthM: number,
+  depthM: number,
+  pxPerMeter: number,
+  minWidthPx = 42,
+  minHeightPx = 18,
+): boolean {
+  if (!Number.isFinite(widthM) || !Number.isFinite(depthM) || !Number.isFinite(pxPerMeter) || pxPerMeter <= 0) {
+    return false;
+  }
+  return widthM * pxPerMeter >= minWidthPx && depthM * pxPerMeter >= minHeightPx;
+}
+

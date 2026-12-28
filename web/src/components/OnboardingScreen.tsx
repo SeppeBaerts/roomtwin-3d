@@ -206,10 +206,21 @@ export function OnboardingScreen({
                 Upload Photos or LiDAR Bundle
               </button>
             </div>
+            <div className="capture-progress-pill" role="status" aria-live="polite">
+              <span className="capture-progress-text mono-value">
+                {uploadFrames.length} / 12 recommended shots
+              </span>
+              <span className="capture-progress-track" aria-hidden="true">
+                <span
+                  className="capture-progress-fill"
+                  style={{ width: `${Math.min(100, Math.round((uploadFrames.length / 12) * 100))}%` }}
+                />
+              </span>
+            </div>
             <div className="calm-dropzone-extras">
               <button
                 type="button"
-                className="text-btn"
+                className="text-btn dropzone-extra-btn"
                 onClick={() => depthInputRef.current?.click()}
               >
                 Add Depth Maps
@@ -217,7 +228,7 @@ export function OnboardingScreen({
               <span className="dot-sep" aria-hidden="true">|</span>
               <button
                 type="button"
-                className="text-btn"
+                className="text-btn dropzone-extra-btn"
                 onClick={() => manifestInputRef.current?.click()}
               >
                 Attach manifest.json
@@ -379,7 +390,7 @@ export function OnboardingScreen({
                     />
                     <div className="space-preview-info">
                       <div className="section-row-between">
-                        <span className="space-preview-name">{ds.name}</span>
+                        <span className="space-preview-name room-preview-title">{ds.name}</span>
                         <span className="metric-sand-badge mono-value">
                           {formatArea(ds.ground_truth.floor_area_m2, unitSystem)}
                         </span>

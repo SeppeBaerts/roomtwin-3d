@@ -3,17 +3,24 @@ import type { RoomMeasurements, Vec2 } from '../types/contracts';
 import {
   clampPointInsidePolygonXZ,
   clampProjectedLabel,
+  computeContainedVerticalFovDeg,
+  computeFocusCameraPosition,
   computeHeroFpvViewpoints,
   computeLocalMeasurement,
   computeMatchedVerticalFovDeg,
+  computeNearestClearance,
   computePolygonCentroidXZ,
   computeVerticalFovDeg,
   distanceToFurnitureFootprintXZ,
   extractSnapCandidates,
+  getWindowSkyPreset,
   isPointInPolygonXZ,
+  isWallCutawayFacing,
   kelvinToHexColor,
   parsePoseC2W,
   polygonBoundsXZ,
+  segmentIntersectsAABB,
+  shouldShowFloorplanLabel,
 } from '../utils/geometry';
 
 const RECT_ROOM: Vec2[] = [
@@ -301,5 +308,149 @@ describe('3D geometry and camera math utilities', () => {
 
     const topEdge = clampProjectedLabel(180, -8, 360, 520, 36, 24);
     expect(topEdge.y).toBeGreaterThanOrEqual(20);
+  });
+
+  it('returns mood-reactive window sky presets for every lighting atmosphere', () => {
+    expect(getWindowSkyPreset('daylight')).toMatchObject({ emissiveHex: 0xd8ecff, emissiveIntensity: 0.95 });
+    expect(getWindowSkyPreset('golden_hour')).toMatchObject({ emissiveHex: 0xffbc7d, emissiveIntensity: 1.15 });
+    expect(getWindowSkyPreset('evening_warm')).toMatchObject({ emissiveHex: 0x22304c, emissiveIntensity: 0.35 });
+    expect(getWindowSkyPreset('studio_neutral')).toMatchObject({ emissiveHex: 0xedf0f4, emissiveIntensity: 0.75 });
+  });
+
+  it('detects front-facing dollhouse cutaway walls via dot(inward_normal, cam_to_wall) > 0', () => {
+    const northWall = { start_xz: [-2.7, -2.1] as Vec2, end_xz: [2.7, -2.1] as Vec2, inward_normal: [0, 0, 1] as [number, number, number] };
+    const southWall = { start_xz: [2.7, 2.1] as Vec2, end_xz: [-2.7, 2.1] as Vec2, inward_normal: [0, 0, -1] as [number, number, number] };
+    const camPos: [number, number, number] = [4.5, 5.2, 5.0];
+    expect(isWallCutawayFacing(southWall, camPos)).toBe(true);
+    expect(isWallCutawayFacing(northWall, camPos)).toBe(false);
+  });
+
+  it('picks an unoccluded camera position around furniture avoiding blocking consoles', () => {
+    const m = makeSampleMeasurements();
+    // Place sofa near north wall and tall media console blocking directly toward south
+    m.furniture = [
+      {
+        object_id: 'furniture_sofa_0',
+        label: 'Sofa',
+        category: 'seating',
+        mesh_node_name: 'furniture_sofa_0',
+        center_xyz: [0, 0.42, -1.2],
+        dimensions_xyz: [2.2, 0.84, 0.95],
+        yaw_rad: 0,
+        confidence: 0.95,
+      },
+      {
+        object_id: 'furniture_console_0',
+        label: 'Media Console',
+        category: 'storage',
+        mesh_node_name: 'furniture_console_0',
+        center_xyz: [0, 0.95, 0.9],
+        dimensions_xyz: [2.0, 1.9, 0.5],
+        yaw_rad: 0,
+        confidence: 0.92,
+      },
+    ];
+    const sofaBox = {
+      minX: -1.1,
+      minY: 0,
+      minZ: -1.675,
+      maxX: 1.1,
+      maxY: 0.84,
+      maxZ: -0.725,
+    };
+    const consoleBox = {
+      minX: -1.0,
+      minY: 0,
+      minZ: 0.65,
+      maxX: 1.0,
+      maxY: 1.9,
+      maxZ: 1.15,
+    };
+    // Verify slab segment intersection helper catches blocked straight-line sightline
+    expect(segmentIntersectsAABB([0, 1.5, 2.5], [0, 0.42, -1.2], consoleBox, 0.08)).toBe(true);
+    expect(segmentIntersectsAABB([2.5, 1.65, -0.5], [0, 0.42, -1.2], consoleBox, 0.08)).toBe(false);
+
+    const res = computeFocusCameraPosition(sofaBox, 'furniture_sofa_0', m);
+    expect(res.occluded).toBe(false);
+    expect(res.camPos[1]).toBeGreaterThanOrEqual(1.65);
+    expect(segmentIntersectsAABB(res.camPos, res.lookTarget, consoleBox, 0.08)).toBe(false);
+  });
+
+  it('computes nearest meaningful furniture clearance skipping flush backing wall', () => {
+    const m = makeSampleMeasurements();
+    const sofa = {
+      object_id: 'furniture_sofa_0',
+      label: 'Sofa',
+      category: 'seating',
+      mesh_node_name: 'furniture_sofa_0',
+      center_xyz: [0, 0.42, -1.62] as [number, number, number],
+      dimensions_xyz: [2.2, 0.84, 0.96] as [number, number, number], // back touches z = -2.10 (0.00 m to North Wall)
+      yaw_rad: 0,
+      confidence: 0.95,
+    };
+    const coffeeTable = {
+      object_id: 'furniture_coffee_0',
+      label: 'Coffee Table',
+      category: 'table',
+      mesh_node_name: 'furniture_coffee_0',
+      center_xyz: [0, 0.22, -0.36] as [number, number, number], // z spans -0.56..-0.16 => 0.58 m gap from sofa front (-1.14)
+      dimensions_xyz: [1.2, 0.44, 0.4] as [number, number, number],
+      yaw_rad: 0,
+      confidence: 0.94,
+    };
+    m.furniture = [sofa, coffeeTable];
+
+    const clearance = computeNearestClearance(sofa, m);
+    expect(clearance).not.toBeNull();
+    expect(clearance!.targetLabel).toBe('Coffee Table');
+    expect(clearance!.targetKind).toBe('furniture');
+    expect(clearance!.distanceM).toBeCloseTo(0.58, 2);
+  });
+
+  it('keeps L-shaped island kitchen walkthrough spawn >= 0.95m clear of the central island', () => {
+    const m = makeSampleMeasurements();
+    m.floor_polygon_xz = L_SHAPED_ROOM;
+    m.furniture = [
+      {
+        object_id: 'furniture_island_0',
+        label: 'Kitchen Island',
+        category: 'island',
+        mesh_node_name: 'furniture_island_0',
+        center_xyz: [-0.8, 0.45, -0.6],
+        dimensions_xyz: [1.8, 0.9, 0.9],
+        yaw_rad: 0,
+        confidence: 0.96,
+      },
+      {
+        object_id: 'furniture_cabinets_0',
+        label: 'Base Cabinets',
+        category: 'storage',
+        mesh_node_name: 'furniture_cabinets_0',
+        center_xyz: [1.4, 0.45, -1.9],
+        dimensions_xyz: [2.4, 0.9, 0.6],
+        yaw_rad: 0,
+        confidence: 0.95,
+      },
+    ];
+    const viewpoints = computeHeroFpvViewpoints(m, 1.58);
+    expect(viewpoints.length).toBeGreaterThanOrEqual(1);
+    const islandDist = distanceToFurnitureFootprintXZ(
+      viewpoints[0].position[0],
+      viewpoints[0].position[2],
+      m.furniture[0],
+    );
+    expect(islandDist).toBeGreaterThanOrEqual(0.95 - 1e-6);
+  });
+
+  it('matches horizontal FOV in contain (Fit) mode for portrait phones and hides narrow floorplan labels', () => {
+    const intr = { width: 640, height: 480, fx: 525, fy: 525 };
+    // Portrait phone (0.75 aspect) showing 4:3 photo in contain (Fit) mode expands VFOV to preserve HFOV
+    expect(computeContainedVerticalFovDeg(intr, 0.75)).toBeGreaterThan(49.13);
+    // Landscape viewport preserves VFOV
+    expect(computeContainedVerticalFovDeg(intr, 16 / 9)).toBeCloseTo(49.13, 1);
+
+    // Narrow storage box (<42px on screen) hides label to avoid "stora." truncation
+    expect(shouldShowFloorplanLabel(0.55, 0.45, 50, 42, 18)).toBe(false);
+    expect(shouldShowFloorplanLabel(2.2, 0.95, 50, 42, 18)).toBe(true);
   });
 });

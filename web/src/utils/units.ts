@@ -131,3 +131,27 @@ export function formatEntityDisplayName(nodeName: string, fallback?: string): st
     .map((part) => (part.length > 0 ? part[0].toUpperCase() + part.slice(1) : part))
     .join(' ');
 }
+
+/**
+ * Strips redundant trailing numeric wall index suffixes (e.g. "North Wall 0" -> "North Wall")
+ * while keeping non-cardinal identifiers readable (e.g. "wall_0" -> "Wall 1").
+ */
+export function formatWallDisplayName(label: string | undefined, wallId: string): string {
+  const cleanedLabel = label?.trim();
+  if (cleanedLabel) {
+    const stripped = cleanedLabel.replace(/\s+\d+$/, '').trim();
+    if (stripped.length > 0 && /^(north|south|east|west|front|back|left|right|inner|outer|alcove)\b/i.test(stripped)) {
+      return stripped;
+    }
+    if (/wall$/i.test(stripped) && stripped.length > 4) {
+      return stripped;
+    }
+    return cleanedLabel;
+  }
+  const match = wallId.match(/^wall_(\d+)$/i);
+  if (match) {
+    return `Wall ${Number(match[1]) + 1}`;
+  }
+  return formatEntityDisplayName(wallId);
+}
+
