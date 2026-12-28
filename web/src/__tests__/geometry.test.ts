@@ -3,6 +3,7 @@ import type { RoomMeasurements, Vec2 } from '../types/contracts';
 import {
   clampPointInsidePolygonXZ,
   clampProjectedLabel,
+  computeCapturePhases,
   computeContainedVerticalFovDeg,
   computeFocusCameraPosition,
   computeHeroFpvViewpoints,
@@ -13,6 +14,9 @@ import {
   computeVerticalFovDeg,
   distanceToFurnitureFootprintXZ,
   extractSnapCandidates,
+  getDefaultPhotoFitMode,
+  getFloorplanFurnitureLabel,
+  getFloorplanVerticalWallOffsetM,
   getWindowSkyPreset,
   isPointInPolygonXZ,
   isWallCutawayFacing,
@@ -310,11 +314,13 @@ describe('3D geometry and camera math utilities', () => {
     expect(topEdge.y).toBeGreaterThanOrEqual(20);
   });
 
-  it('returns mood-reactive window sky presets for every lighting atmosphere', () => {
-    expect(getWindowSkyPreset('daylight')).toMatchObject({ emissiveHex: 0xd8ecff, emissiveIntensity: 0.95 });
-    expect(getWindowSkyPreset('golden_hour')).toMatchObject({ emissiveHex: 0xffbc7d, emissiveIntensity: 1.15 });
-    expect(getWindowSkyPreset('evening_warm')).toMatchObject({ emissiveHex: 0x22304c, emissiveIntensity: 0.35 });
-    expect(getWindowSkyPreset('studio_neutral')).toMatchObject({ emissiveHex: 0xedf0f4, emissiveIntensity: 0.75 });
+  it('returns mood-reactive window sky presets with balanced non-blown-out exposure', () => {
+    const daylight = getWindowSkyPreset('daylight');
+    expect(daylight.emissiveIntensity).toBeLessThanOrEqual(0.45);
+    expect(daylight).toMatchObject({ emissiveHex: 0x9ac8f0, emissiveIntensity: 0.38 });
+    expect(getWindowSkyPreset('golden_hour')).toMatchObject({ emissiveHex: 0xffb26b, emissiveIntensity: 0.65 });
+    expect(getWindowSkyPreset('evening_warm')).toMatchObject({ emissiveHex: 0x1e2c48, emissiveIntensity: 0.28 });
+    expect(getWindowSkyPreset('studio_neutral')).toMatchObject({ emissiveHex: 0xdbe2ea, emissiveIntensity: 0.35 });
   });
 
   it('detects front-facing dollhouse cutaway walls via dot(inward_normal, cam_to_wall) > 0', () => {
@@ -439,7 +445,7 @@ describe('3D geometry and camera math utilities', () => {
       viewpoints[0].position[2],
       m.furniture[0],
     );
-    expect(islandDist).toBeGreaterThanOrEqual(0.95 - 1e-6);
+    expect(islandDist).toBeGreaterThanOrEqual(1.25 - 1e-6);
   });
 
   it('matches horizontal FOV in contain (Fit) mode for portrait phones and hides narrow floorplan labels', () => {
@@ -452,5 +458,50 @@ describe('3D geometry and camera math utilities', () => {
     // Narrow storage box (<42px on screen) hides label to avoid "stora." truncation
     expect(shouldShowFloorplanLabel(0.55, 0.45, 50, 42, 18)).toBe(false);
     expect(shouldShowFloorplanLabel(2.2, 0.95, 50, 42, 18)).toBe(true);
+  });
+
+  it('defaults Photo Match to Fit (contain) on portrait or narrow phone viewports and Fill (cover) on desktop', () => {
+    expect(getDefaultPhotoFitMode(390, 844)).toBe('contain');
+    expect(getDefaultPhotoFitMode(600, 420)).toBe('contain');
+    expect(getDefaultPhotoFitMode(1440, 900)).toBe('cover');
+    expect(getDefaultPhotoFitMode(960, 640)).toBe('cover');
+  });
+
+  it('maps friendly short furniture labels for 2D floorplan boxes and adds +6px vertical wall offset', () => {
+    expect(getFloorplanFurnitureLabel({ label: 'Sectional Sofa', category: 'seating' })).toBe('Sofa');
+    expect(getFloorplanFurnitureLabel({ label: 'Accent Armchair', category: 'seating' })).toBe('Chair');
+    expect(getFloorplanFurnitureLabel({ label: 'Oak Coffee Table', category: 'table' })).toBe('Table');
+    expect(getFloorplanFurnitureLabel({ label: 'Media Console', category: 'storage' })).toBe('Console');
+    expect(getFloorplanFurnitureLabel({ label: 'Kitchen Island', category: 'island' })).toBe('Island');
+    expect(getFloorplanFurnitureLabel({ label: 'King Bed', category: 'bed' })).toBe('Bed');
+    expect(getFloorplanFurnitureLabel({ label: 'Walnut Wardrobe', category: 'storage' })).toBe('Wardrobe');
+    expect(getFloorplanFurnitureLabel({ category: 'storage' })).toBe('Console');
+
+    // +6px at 60 px/m adds exactly +0.10m outward margin
+    expect(getFloorplanVerticalWallOffsetM(60, 0.64, 6)).toBeCloseTo(0.74, 4);
+    expect(getFloorplanVerticalWallOffsetM(0, 0.64, 6)).toBeGreaterThan(0.64);
+  });
+
+  it('computes 4-phase guided capture progress across Corners, Walls, Openings, and Floor', () => {
+    const p0 = computeCapturePhases(0);
+    expect(p0.map((p) => p.label)).toEqual(['Corners', 'Walls', 'Openings', 'Floor']);
+    expect(p0.map((p) => p.complete)).toEqual([false, false, false, false]);
+    expect(p0.map((p) => p.active)).toEqual([true, false, false, false]);
+
+    const p3 = computeCapturePhases(3);
+    expect(p3.map((p) => p.complete)).toEqual([true, false, false, false]);
+    expect(p3.map((p) => p.active)).toEqual([false, true, false, false]);
+
+    const p6 = computeCapturePhases(6);
+    expect(p6.map((p) => p.complete)).toEqual([true, true, false, false]);
+    expect(p6.map((p) => p.active)).toEqual([false, false, true, false]);
+
+    const p9 = computeCapturePhases(9);
+    expect(p9.map((p) => p.complete)).toEqual([true, true, true, false]);
+    expect(p9.map((p) => p.active)).toEqual([false, false, false, true]);
+
+    const p12 = computeCapturePhases(12);
+    expect(p12.map((p) => p.complete)).toEqual([true, true, true, true]);
+    expect(p12.every((p) => !p.active)).toBe(true);
   });
 });

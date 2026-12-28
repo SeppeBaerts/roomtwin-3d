@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from '@testing-library/react';
+import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DatasetInfo, ReconstructionResult } from '../types/contracts';
@@ -322,10 +322,15 @@ describe('RoomTwin 3D Studio App', () => {
       expect(screen.getByText('Master Bedroom')).toBeInTheDocument();
     });
 
-    // Mobile camera input supports rear environment camera capture and shows capture progress pill
+    // Mobile camera input supports rear environment camera capture and shows 4-phase guided capture strip
     const camInput = screen.getByTestId('mobile-camera-input');
     expect(camInput).toHaveAttribute('capture', 'environment');
     expect(screen.getByText('0 / 12 recommended shots')).toBeInTheDocument();
+    const phaseList = screen.getByRole('list', { name: 'Recommended capture phases' });
+    expect(phaseList).toHaveTextContent('Corners');
+    expect(phaseList).toHaveTextContent('Walls');
+    expect(phaseList).toHaveTextContent('Openings');
+    expect(phaseList).toHaveTextContent('Floor');
 
     // Launch reconstruction from onboarding CTA
     await user.click(screen.getByRole('button', { name: 'Reconstruct 3D Room' }));
@@ -353,10 +358,11 @@ describe('RoomTwin 3D Studio App', () => {
     await user.click(screen.getByRole('button', { name: 'Stop Tour' }));
     expect(screen.getByRole('button', { name: 'Play Tour' })).toHaveAttribute('aria-pressed', 'false');
 
-    // Verify Quick Render switcher switches to Point Cloud
+    // Verify Quick Render switcher switches to Point Cloud and mobile pill shows discoverable View: Cloud wording
     const quickPcBtn = screen.getByRole('button', { name: 'Point Cloud' });
     await user.click(quickPcBtn);
     expect(quickPcBtn).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByRole('button', { name: /View: Cloud/i })).toHaveTextContent('View: Cloud');
 
     // Verify Tap-to-Inspect Furniture Mini-Card shows nearest clearance and dismisses cleanly
     await user.click(screen.getByText('Sectional Sofa'));
@@ -367,10 +373,16 @@ describe('RoomTwin 3D Studio App', () => {
     await user.click(screen.getByRole('button', { name: 'Dismiss furniture details' }));
     expect(screen.queryByRole('region', { name: 'Selected furniture details' })).not.toBeInTheDocument();
 
-    // Verify Download Spec Sheet button and iOS Quick Look AR link
+    // Verify Download Spec Sheet button and Desktop Send to Phone AR QR modal
     expect(screen.getByRole('button', { name: 'Download Spec Sheet' })).toBeInTheDocument();
-    const iosArLink = screen.getByRole('link', { name: 'View in AR (iOS)' });
+    await user.click(screen.getByRole('button', { name: 'Send to Phone AR' }));
+    const arDialog = screen.getByRole('dialog', { name: 'Send to Phone AR' });
+    expect(within(arDialog).getByRole('img', { name: /QR code linking to/i })).toBeInTheDocument();
+    const iosArLink = within(arDialog).getByRole('link', { name: 'View in AR (iOS)' });
     expect(iosArLink).toHaveAttribute('rel', 'ar');
+    expect(within(arDialog).getByRole('link', { name: 'Download .usdz' })).toBeInTheDocument();
+    expect(within(arDialog).getByRole('link', { name: 'Download .glb' })).toBeInTheDocument();
+    await user.click(within(arDialog).getByRole('button', { name: 'Close Send to Phone AR dialog' }));
 
     // Verify Measure status chip renders bottom-center Pick Point A + Calibrate shortcut when uncalibrated
     const measureHeaderBtn = screen.getByRole('button', { name: 'Measure' });
@@ -440,5 +452,88 @@ describe('RoomTwin 3D Studio App', () => {
       expect(alert).toHaveTextContent('Reconstruction service unavailable.');
       expect(screen.getByRole('button', { name: 'Retry' })).toBeInTheDocument();
     });
+  });
+
+  it('defaults Photo Match to Fit on portrait phones and renders Clear next to Undo in Measure mode', async () => {
+    Object.defineProperty(window, 'innerWidth', { writable: true, configurable: true, value: 390 });
+    Object.defineProperty(window, 'innerHeight', { writable: true, configurable: true, value: 844 });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes('/api/datasets')) {
+          return Promise.resolve(
+            new Response(JSON.stringify({ datasets: MOCK_DATASETS }), { status: 200 }),
+          );
+        }
+        if (url.includes('/api/sessions/from-dataset/')) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                ...COMPLETED_SESSION,
+                measurements: {
+                  ...COMPLETED_SESSION.measurements!,
+                  annotations: [
+                    {
+                      annotation_id: 'ann_1',
+                      label: 'Span 1',
+                      raw_point_a: [0, 0, 0],
+                      raw_point_b: [1, 0, 0],
+                      snapped_point_a: [0, 0, 0],
+                      snapped_point_b: [1, 0, 0],
+                      snapped_a: true,
+                      snapped_b: true,
+                      distance_m: 1.0,
+                      horizontal_distance_m: 1.0,
+                      vertical_delta_m: 0,
+                      delta_xyz: [1, 0, 0],
+                      accuracy_bound_cm: 1.5,
+                      scale_calibrated: true,
+                    },
+                  ],
+                },
+              }),
+              { status: 202 },
+            ),
+          );
+        }
+        return Promise.resolve(new Response(JSON.stringify({ sessions: [] }), { status: 200 }));
+      }),
+    );
+
+    const user = userEvent.setup();
+    render(<App />);
+
+    await waitFor(() => {
+      expect(screen.getByText('Modern Living Room')).toBeInTheDocument();
+    });
+
+    await user.click(screen.getByRole('button', { name: 'Reconstruct 3D Room' }));
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /View: PBR/i })).toBeInTheDocument();
+    });
+
+    // Open mobile details sheet to toggle Measure mode and verify Undo + Clear appear together
+    await user.click(screen.getByRole('button', { name: 'Open room details and measurements' }));
+    await user.click(screen.getByRole('tab', { name: /Measure \(1\)/i }));
+    await user.click(screen.getByRole('button', { name: 'Start Laser Measure' }));
+    await user.click(screen.getByRole('button', { name: 'Close metrics drawer' }));
+
+    expect(screen.getByRole('button', { name: 'Undo' })).toBeInTheDocument();
+    const clearBtn = screen.getByRole('button', { name: 'Clear' });
+    expect(clearBtn).toBeInTheDocument();
+    await user.click(clearBtn);
+    expect(screen.queryByRole('button', { name: 'Undo' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Clear' })).not.toBeInTheDocument();
+
+    // Switch to Floorplan and verify short friendly furniture label 'Sofa' renders
+    await user.click(screen.getAllByRole('tab', { name: 'Floorplan' })[0]);
+    const svg = screen.getByRole('img', { name: 'Interactive metric room floorplan' });
+    expect(svg).toHaveTextContent('Sofa');
+
+    // Switch to Photo Match on portrait 390x844 and verify Fit is pressed by default
+    await user.click(screen.getByRole('tab', { name: 'Photo' }));
+    expect(screen.getByRole('button', { name: 'Fit' })).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByRole('button', { name: 'Fill' })).toHaveAttribute('aria-pressed', 'false');
   });
 });
