@@ -358,8 +358,8 @@ export function extractSnapCandidates(measurements: RoomMeasurements | null): Sn
       [-hx, hz],
     ];
     corners.forEach(([lx, lz], i) => {
-      const rx = cx + lx * cos - lz * sin;
-      const rz = cz + lx * sin + lz * cos;
+      const rx = cx + lx * cos + lz * sin;
+      const rz = cz - lx * sin + lz * cos;
       candidates.push({
         id: `${item.object_id}_top_${i}`,
         point: [rx, topY, rz],

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { resolveArtifactUrl } from '../api/client';
 import type {
   CameraMode,
   ReconstructionResult,
@@ -163,7 +164,7 @@ export function TopStudioBar({
             <div className="export-menu" role="menu" aria-label="Export artifacts">
               <a
                 role="menuitem"
-                href={artifacts.glb_url}
+                href={resolveArtifactUrl(artifacts.glb_url, session?.revision)}
                 download="room.glb"
                 onClick={() => setExportOpen(false)}
               >
@@ -172,7 +173,7 @@ export function TopStudioBar({
               </a>
               <a
                 role="menuitem"
-                href={artifacts.usdz_url}
+                href={resolveArtifactUrl(artifacts.usdz_url, session?.revision)}
                 download="room.usdz"
                 onClick={() => setExportOpen(false)}
               >
@@ -181,7 +182,7 @@ export function TopStudioBar({
               </a>
               <a
                 role="menuitem"
-                href={artifacts.ply_url}
+                href={resolveArtifactUrl(artifacts.ply_url, session?.revision)}
                 download="room.ply"
                 onClick={() => setExportOpen(false)}
               >
@@ -190,7 +191,7 @@ export function TopStudioBar({
               </a>
               <a
                 role="menuitem"
-                href={artifacts.floorplan_svg_url}
+                href={resolveArtifactUrl(artifacts.floorplan_svg_url, session?.revision)}
                 download="floorplan.svg"
                 onClick={() => setExportOpen(false)}
               >
@@ -199,7 +200,7 @@ export function TopStudioBar({
               </a>
               <a
                 role="menuitem"
-                href={artifacts.measurements_json_url}
+                href={resolveArtifactUrl(artifacts.measurements_json_url, session?.revision)}
                 download="measurements.json"
                 onClick={() => setExportOpen(false)}
               >
@@ -211,7 +212,7 @@ export function TopStudioBar({
         </div>
 
         <a
-          href={artifacts?.glb_url ?? '#'}
+          href={artifacts ? resolveArtifactUrl(artifacts.glb_url, session?.revision) : '#'}
           download="room.glb"
           className={`icon-btn ${!artifacts ? 'is-disabled' : ''}`}
           aria-label="Download GLB model"

@@ -175,7 +175,7 @@ export function FloorplanPanel({
               return (
                 <g
                   key={item.object_id}
-                  transform={`translate(${cx} ${cz}) rotate(${deg})`}
+                  transform={`translate(${cx} ${cz}) rotate(${-deg})`}
                   onClick={(e) => {
                     e.stopPropagation();
                     onSelectEntity(item.mesh_node_name);

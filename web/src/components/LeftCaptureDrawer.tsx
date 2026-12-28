@@ -1,4 +1,5 @@
 import { useRef, useState, type DragEvent } from 'react';
+import { resolveApiUrl } from '../api/client';
 import type {
   DatasetId,
   DatasetInfo,
@@ -340,7 +341,7 @@ export function LeftCaptureDrawer({
                     >
                       <div className="dataset-thumb-wrap">
                         <img
-                          src={ds.thumbnail_url}
+                          src={resolveApiUrl(ds.thumbnail_url)}
                           alt={ds.name}
                           className="dataset-thumb"
                           loading="lazy"

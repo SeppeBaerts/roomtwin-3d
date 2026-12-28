@@ -103,6 +103,8 @@ interface CameraAnimation {
   endTarget: THREE.Vector3;
   startFov: number;
   endFov: number;
+  startQuaternion?: THREE.Quaternion;
+  endQuaternion?: THREE.Quaternion;
 }
 
 export class RoomSceneManager {
@@ -371,7 +373,62 @@ export class RoomSceneManager {
     this.reticleGroup.visible = false;
   }
 
+  private isSharedMaterial(mat: THREE.Material): boolean {
+    return (
+      mat === this.sharedClayMaterial ||
+      mat === this.sharedDepthMaterial ||
+      mat === this.sharedWireframeShellMaterial
+    );
+  }
+
+  private disposeMaterialWithTextures(
+    mat: THREE.Material,
+    disposedMaterials: Set<THREE.Material>,
+    disposedTextures: Set<THREE.Texture>,
+  ): void {
+    if (this.isSharedMaterial(mat) || disposedMaterials.has(mat)) return;
+    disposedMaterials.add(mat);
+
+    const candidate = mat as unknown as Record<string, unknown>;
+    const texKeys = [
+      'map',
+      'normalMap',
+      'roughnessMap',
+      'metalnessMap',
+      'aoMap',
+      'emissiveMap',
+      'bumpMap',
+      'alphaMap',
+      'displacementMap',
+      'lightMap',
+      'specularMap',
+      'clearcoatMap',
+      'clearcoatNormalMap',
+      'clearcoatRoughnessMap',
+    ];
+    for (const key of texKeys) {
+      const value = candidate[key];
+      if (value instanceof THREE.Texture && !disposedTextures.has(value)) {
+        disposedTextures.add(value);
+        value.dispose();
+      }
+    }
+    mat.dispose();
+  }
+
+  private disposeOriginalMaterials(): void {
+    const disposedMaterials = new Set<THREE.Material>();
+    const disposedTextures = new Set<THREE.Texture>();
+    this.originalMaterials.forEach((rec) => {
+      const list = Array.isArray(rec.material) ? rec.material : [rec.material];
+      list.forEach((m) => this.disposeMaterialWithTextures(m, disposedMaterials, disposedTextures));
+    });
+    this.originalMaterials.clear();
+  }
+
   private clearGroup(group: THREE.Group): void {
+    const disposedMaterials = new Set<THREE.Material>();
+    const disposedTextures = new Set<THREE.Texture>();
     while (group.children.length > 0) {
       const child = group.children[0];
       group.remove(child);
@@ -379,22 +436,11 @@ export class RoomSceneManager {
         if (obj instanceof THREE.Mesh || obj instanceof THREE.Line || obj instanceof THREE.Points) {
           obj.geometry?.dispose();
           if (Array.isArray(obj.material)) {
-            obj.material.forEach((m) => {
-              if (
-                m !== this.sharedClayMaterial &&
-                m !== this.sharedDepthMaterial &&
-                m !== this.sharedWireframeShellMaterial
-              ) {
-                m.dispose();
-              }
-            });
-          } else if (
-            obj.material &&
-            obj.material !== this.sharedClayMaterial &&
-            obj.material !== this.sharedDepthMaterial &&
-            obj.material !== this.sharedWireframeShellMaterial
-          ) {
-            obj.material.dispose();
+            obj.material.forEach((m) =>
+              this.disposeMaterialWithTextures(m, disposedMaterials, disposedTextures),
+            );
+          } else if (obj.material) {
+            this.disposeMaterialWithTextures(obj.material, disposedMaterials, disposedTextures);
           }
         }
       });
@@ -585,6 +631,7 @@ export class RoomSceneManager {
     this.webglError = null;
     this.notifyLoadState();
 
+    this.disposeOriginalMaterials();
     this.clearGroup(this.roomGroup);
     this.clearGroup(this.wireframeOverlayGroup);
     this.clearGroup(this.pointCloudGroup);
@@ -594,7 +641,6 @@ export class RoomSceneManager {
     this.wallNodes = [];
     this.floorMeshes = [];
     this.roomMeshes = [];
-    this.originalMaterials.clear();
 
     this.rebuildLighting();
     this.rebuildMeasurementMeshes();
@@ -612,7 +658,7 @@ export class RoomSceneManager {
       let vertexCount = 0;
       let triangleCount = 0;
 
-      // Index semantic nodes per CONTRACTS.md §3.2
+      // Index semantic nodes per CONTRACTS.md Section 3.2
       gltf.scene.traverse((obj) => {
         const name = obj.name || '';
         if (name) {
@@ -750,6 +796,7 @@ export class RoomSceneManager {
     this.vertexCount = 0;
     this.triangleCount = 0;
 
+    this.disposeOriginalMaterials();
     this.clearGroup(this.roomGroup);
     this.clearGroup(this.wireframeOverlayGroup);
     this.clearGroup(this.pointCloudGroup);
@@ -760,7 +807,6 @@ export class RoomSceneManager {
     this.wallNodes = [];
     this.floorMeshes = [];
     this.roomMeshes = [];
-    this.originalMaterials.clear();
 
     this.stageGroup.visible = true;
     this.rebuildLighting();
@@ -1170,7 +1216,7 @@ export class RoomSceneManager {
       (this.container.clientWidth || 1280) / Math.max(1, this.container.clientHeight || 720);
     const fovDeg = computeMatchedVerticalFovDeg(frame.intrinsics, vpAspect);
     if (animate) {
-      this.startCameraAnim(parsed.position, parsed.lookTarget, fovDeg, 450);
+      this.startCameraAnim(parsed.position, parsed.lookTarget, fovDeg, 450, parsed.quaternion);
     } else {
       this.cameraAnim = null;
       this.perspectiveCamera.position.copy(parsed.position);
@@ -1185,6 +1231,7 @@ export class RoomSceneManager {
     endTarget: THREE.Vector3,
     endFov: number,
     durationMs: number,
+    endQuaternion?: THREE.Quaternion,
   ): void {
     const currentTarget = new THREE.Vector3();
     if (this.orbitControls && this.orbitControls.enabled) {
@@ -1202,6 +1249,8 @@ export class RoomSceneManager {
       endTarget: endTarget.clone(),
       startFov: this.perspectiveCamera.fov,
       endFov,
+      startQuaternion: endQuaternion ? this.perspectiveCamera.quaternion.clone() : undefined,
+      endQuaternion: endQuaternion ? endQuaternion.clone() : undefined,
     };
   }
 
@@ -1315,6 +1364,12 @@ export class RoomSceneManager {
     this.ceilingHidden = shouldHide;
     this.ceilingNodes.forEach((node) => {
       node.visible = !shouldHide;
+    });
+    this.wireframeOverlayGroup.children.forEach((child) => {
+      const sem = String(child.userData.semanticName || '');
+      if (sem === 'ceiling' || sem.startsWith('ceiling_')) {
+        child.visible = !shouldHide;
+      }
     });
   }
 
@@ -1516,7 +1571,12 @@ export class RoomSceneManager {
   };
 
   private onPointerMove = (e: PointerEvent): void => {
-    this.updateHoverMeasure(e.clientX, e.clientY);
+    if (e.target === this.renderer?.domElement) {
+      this.updateHoverMeasure(e.clientX, e.clientY);
+    } else if (this.measureActive) {
+      this.reticleGroup.visible = false;
+      this.hoverPoint = null;
+    }
     if (!this.isPointerDown) return;
 
     const dx = e.clientX - this.pointerLastPos.x;
@@ -1623,13 +1683,23 @@ export class RoomSceneManager {
       const look = new THREE.Vector3().lerpVectors(this.cameraAnim.startTarget, this.cameraAnim.endTarget, eased);
       this.perspectiveCamera.fov = THREE.MathUtils.lerp(this.cameraAnim.startFov, this.cameraAnim.endFov, eased);
       this.perspectiveCamera.updateProjectionMatrix();
-      this.perspectiveCamera.lookAt(look);
+      if (this.cameraAnim.startQuaternion && this.cameraAnim.endQuaternion) {
+        this.perspectiveCamera.quaternion.slerpQuaternions(
+          this.cameraAnim.startQuaternion,
+          this.cameraAnim.endQuaternion,
+          eased,
+        );
+      } else {
+        this.perspectiveCamera.lookAt(look);
+      }
       if (this.orbitControls) {
         this.orbitControls.target.copy(look);
       }
       if (t >= 1) {
-        this.fpvPos.copy(this.cameraAnim.endPos);
-        this.fpvTargetPos.copy(this.cameraAnim.endPos);
+        if (this.cameraMode === 'fpv') {
+          this.fpvPos.copy(this.cameraAnim.endPos);
+          this.fpvTargetPos.copy(this.cameraAnim.endPos);
+        }
         this.cameraAnim = null;
       }
     } else if (this.cameraMode === 'fpv') {
@@ -1782,6 +1852,7 @@ export class RoomSceneManager {
     window.removeEventListener('keyup', this.onKeyUp);
 
     this.clearHighlight();
+    this.disposeOriginalMaterials();
     this.clearGroup(this.stageGroup);
     this.clearGroup(this.lightGroup);
     this.clearGroup(this.roomGroup);

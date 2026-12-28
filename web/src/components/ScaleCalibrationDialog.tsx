@@ -7,6 +7,7 @@ import type {
 } from '../types/contracts';
 import {
   formatLength,
+  formatLengthValue,
   parseDistanceInputToMeters,
 } from '../utils/units';
 import { CloseIcon } from './Icons';
@@ -119,9 +120,9 @@ export function ScaleCalibrationDialog({
       onClose={handleNativeClose}
     >
       <div className="dialog-header">
-        <h1 id="calibrate-dialog-title" className="dialog-title">
+        <h2 id="calibrate-dialog-title" className="dialog-title">
           Calibrate Metric Scale
-        </h1>
+        </h2>
         <button
           type="button"
           className="icon-btn icon-btn-sm"
@@ -195,16 +196,17 @@ export function ScaleCalibrationDialog({
           <input
             type="number"
             step="0.01"
-            min="0.1"
+            min={unitSystem === 'metric' ? '0.1' : '0.33'}
             max={unitSystem === 'metric' ? '50' : '164'}
             className="studio-input mono-value"
-            placeholder={
+            placeholder={formatLengthValue(
               sourceKind === 'wall' && selectedWall
-                ? selectedWall.length_m.toFixed(2)
+                ? selectedWall.length_m
                 : selectedAnn
-                  ? selectedAnn.distance_m.toFixed(2)
-                  : '5.40'
-            }
+                  ? selectedAnn.distance_m
+                  : 5.4,
+              unitSystem,
+            ).toFixed(2)}
             value={distanceInput}
             onChange={(e) => setDistanceInput(e.target.value)}
             autoFocus

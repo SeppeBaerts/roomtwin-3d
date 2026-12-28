@@ -1,3 +1,4 @@
+import { resolveApiUrl } from '../api/client';
 import type { CameraViewFrame, PhotoOverlayStyle } from '../types/contracts';
 import { computeVerticalFovDeg } from '../utils/geometry';
 
@@ -97,7 +98,7 @@ export function PhotoOverlayBar({
               onClick={() => onSelectFrame(frame.frame_id)}
               title={frame.frame_id}
             >
-              <img src={frame.image_url} alt={frame.frame_id} loading="lazy" />
+              <img src={resolveApiUrl(frame.image_url)} alt={frame.frame_id} loading="lazy" />
               <span className="mono-muted">{frame.frame_id}</span>
             </button>
           );

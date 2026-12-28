@@ -1,5 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { ApiError, apiClient, resolveApiUrl, subscribeToSession } from '../api/client';
+import {
+  ApiError,
+  apiClient,
+  resolveApiUrl,
+  resolveArtifactUrl,
+  subscribeToSession,
+} from '../api/client';
 import type { ReconstructionResult } from '../types/contracts';
 
 function makeResult(overrides: Partial<ReconstructionResult> = {}): ReconstructionResult {
@@ -29,13 +35,22 @@ describe('apiClient and SSE/polling subscription', () => {
     vi.unstubAllGlobals();
   });
 
-  it('resolves relative and absolute URLs safely', () => {
+  it('resolves relative, absolute, and revisioned artifact URLs safely', () => {
     expect(resolveApiUrl('/api/datasets', '')).toBe('/api/datasets');
     expect(resolveApiUrl('api/health', 'http://127.0.0.1:8000/')).toBe(
       'http://127.0.0.1:8000/api/health',
     );
     expect(resolveApiUrl('https://cdn.example.com/a.glb', 'http://127.0.0.1:8000')).toBe(
       'https://cdn.example.com/a.glb',
+    );
+    expect(resolveArtifactUrl('/api/sessions/ses_1/artifacts/room.glb', 2, 'http://127.0.0.1:8000')).toBe(
+      'http://127.0.0.1:8000/api/sessions/ses_1/artifacts/room.glb?rev=2',
+    );
+    expect(resolveArtifactUrl('/api/sessions/ses_1/artifacts/room.glb?dl=1', 3, '')).toBe(
+      '/api/sessions/ses_1/artifacts/room.glb?dl=1&rev=3',
+    );
+    expect(resolveArtifactUrl('/api/sessions/ses_1/artifacts/room.glb', undefined, '')).toBe(
+      '/api/sessions/ses_1/artifacts/room.glb',
     );
   });
 

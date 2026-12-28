@@ -208,8 +208,15 @@ export function RightInspectorDrawer({
                     {measurements.walls.map((wall) => (
                       <tr
                         key={wall.wall_id}
+                        tabIndex={0}
                         className={selectedEntity === wall.mesh_node_name ? 'is-selected' : ''}
                         onClick={() => onSelectEntity(wall.mesh_node_name)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault();
+                            onSelectEntity(wall.mesh_node_name);
+                          }
+                        }}
                       >
                         <td title={wall.label ?? wall.wall_id}>
                           {wall.label ?? formatEntityDisplayName(wall.wall_id)}
@@ -239,8 +246,15 @@ export function RightInspectorDrawer({
                       {measurements.openings.map((op) => (
                         <tr
                           key={op.opening_id}
+                          tabIndex={0}
                           className={selectedEntity === op.mesh_node_name ? 'is-selected' : ''}
                           onClick={() => onSelectEntity(op.mesh_node_name)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault();
+                              onSelectEntity(op.mesh_node_name);
+                            }
+                          }}
                         >
                           <td>{formatEntityDisplayName(op.opening_id)}</td>
                           <td className="num">
@@ -272,8 +286,15 @@ export function RightInspectorDrawer({
                       {measurements.furniture.map((item) => (
                         <tr
                           key={item.object_id}
+                          tabIndex={0}
                           className={selectedEntity === item.mesh_node_name ? 'is-selected' : ''}
                           onClick={() => onSelectEntity(item.mesh_node_name)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault();
+                              onSelectEntity(item.mesh_node_name);
+                            }
+                          }}
                         >
                           <td title={item.label}>{item.label}</td>
                           <td className="num">

@@ -1,5 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ApiError, apiClient, subscribeToSession } from './api/client';
+import {
+  ApiError,
+  apiClient,
+  resolveApiUrl,
+  resolveArtifactUrl,
+  subscribeToSession,
+} from './api/client';
 import { FloorplanPanel } from './components/FloorplanPanel';
 import { FpvTouchControls } from './components/FpvTouchControls';
 import { LeftCaptureDrawer } from './components/LeftCaptureDrawer';
@@ -256,8 +262,10 @@ export function App() {
     if (result.artifacts?.glb_url && viewerRef.current) {
       void viewerRef.current.loadSession({
         sessionId: result.session_id,
-        glbUrl: result.artifacts.glb_url,
-        plyUrl: result.artifacts.ply_url ?? null,
+        glbUrl: resolveArtifactUrl(result.artifacts.glb_url, result.revision),
+        plyUrl: result.artifacts.ply_url
+          ? resolveArtifactUrl(result.artifacts.ply_url, result.revision)
+          : null,
         measurements: result.measurements ?? null,
         photoFrames: frames,
       });
@@ -492,7 +500,7 @@ export function App() {
               }
             >
               <img
-                src={activePhotoFrame.image_url}
+                src={resolveApiUrl(activePhotoFrame.image_url)}
                 alt={`Captured frame ${activePhotoFrame.frame_id}`}
                 className="photo-comparison-img"
               />
@@ -512,7 +520,14 @@ export function App() {
           {cameraMode === 'topdown' && activeMeasurementsWithLocal ? (
             <FloorplanPanel
               measurements={activeMeasurementsWithLocal}
-              svgUrl={activeSession?.artifacts?.floorplan_svg_url ?? null}
+              svgUrl={
+                activeSession?.artifacts?.floorplan_svg_url
+                  ? resolveArtifactUrl(
+                      activeSession.artifacts.floorplan_svg_url,
+                      activeSession.revision,
+                    )
+                  : null
+              }
               unitSystem={unitSystem}
               cameraXZ={cameraXZ}
               selectedEntity={selectedEntity}
@@ -571,7 +586,7 @@ export function App() {
                         className="quick-room-btn"
                         onClick={() => void handleRunDataset(ds.dataset_id, 'lidar_rgbd')}
                       >
-                        <img src={ds.thumbnail_url} alt={ds.name} />
+                        <img src={resolveApiUrl(ds.thumbnail_url)} alt={ds.name} />
                         <div className="quick-room-meta">
                           <span className="quick-room-name">{ds.name}</span>
                           <span className="mono-muted">

@@ -217,6 +217,36 @@ describe('3D geometry and camera math utilities', () => {
     expect(ann.vertical_delta_m).toBeCloseTo(0, 3);
   });
 
+  it('rotates furniture snap corners with right-handed Y-up R_y(+yaw)', () => {
+    const m = makeSampleMeasurements();
+    // Place furniture at origin with width_x=2.0 (hx=1.0), depth_z=0.5 (hz=0.25), yaw=+pi/2.
+    // Under right-handed +Y up: (+x, +z) -> (+z, -x), so top_0=(-hx,-hz)=(-1,-0.25) -> (-0.25, 1.0).
+    m.furniture = [
+      {
+        object_id: 'furniture_table_0',
+        label: 'Rotated Table',
+        category: 'table',
+        mesh_node_name: 'furniture_table_0',
+        center_xyz: [0, 0.4, 0],
+        dimensions_xyz: [2.0, 0.8, 0.5],
+        yaw_rad: Math.PI / 2,
+        confidence: 0.95,
+      },
+    ];
+    const candidates = extractSnapCandidates(m);
+    const top0 = candidates.find((c) => c.id === 'furniture_table_0_top_0');
+    const top1 = candidates.find((c) => c.id === 'furniture_table_0_top_1');
+    expect(top0).toBeDefined();
+    expect(top1).toBeDefined();
+    // top_0: lx=-1, lz=-0.25 => rx = -0.25, rz = +1.0
+    expect(top0!.point[0]).toBeCloseTo(-0.25, 4);
+    expect(top0!.point[1]).toBeCloseTo(0.8, 4);
+    expect(top0!.point[2]).toBeCloseTo(1.0, 4);
+    // top_1: lx=+1, lz=-0.25 => rx = -0.25, rz = -1.0
+    expect(top1!.point[0]).toBeCloseTo(-0.25, 4);
+    expect(top1!.point[2]).toBeCloseTo(-1.0, 4);
+  });
+
   it('converts color temperatures into realistic warm-to-cool RGB hex values', () => {
     const warm2700 = kelvinToHexColor(2700);
     const cool6500 = kelvinToHexColor(6500);

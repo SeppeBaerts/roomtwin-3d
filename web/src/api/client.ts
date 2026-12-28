@@ -39,6 +39,19 @@ export function resolveApiUrl(path: string, baseUrl = DEFAULT_BASE_URL): string 
   return `${cleanBase}${cleanPath}`;
 }
 
+export function resolveArtifactUrl(
+  path: string,
+  revision?: number | null,
+  baseUrl = DEFAULT_BASE_URL,
+): string {
+  const resolved = resolveApiUrl(path, baseUrl);
+  if (revision === undefined || revision === null || !Number.isFinite(revision)) {
+    return resolved;
+  }
+  const sep = resolved.includes('?') ? '&' : '?';
+  return `${resolved}${sep}rev=${encodeURIComponent(String(revision))}`;
+}
+
 async function parseErrorResponse(res: Response): Promise<ApiError> {
   let code = `HTTP_${res.status}`;
   let message = res.statusText || `Request failed with status ${res.status}`;
