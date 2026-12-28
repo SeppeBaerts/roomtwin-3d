@@ -76,6 +76,7 @@ def _inpaint_holes(
         slices = ndimage.find_objects(labeled)
         local_tone_map = np.broadcast_to(global_tone[None, None, :], (h, w, 3)).copy()
         large_hole_mask = np.zeros((h, w), dtype=bool)
+        small_rgbd_hole_mask = np.zeros((h, w), dtype=bool)
         ring_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (17, 17))
         pad = 14
         total_px = max(float(h * w), 1.0)
@@ -91,7 +92,10 @@ def _inpaint_holes(
             sub_hole = (labeled[y0:y1, x0:x1] == cid).astype(np.uint8)
             hole_area_frac = float(np.count_nonzero(sub_hole)) / total_px
             is_large_hole = hole_area_frac >= 0.04
-            if hole_area_frac >= 0.02:
+            is_small_rgbd = is_rgbd and hole_area_frac < 0.12
+            if is_small_rgbd:
+                small_rgbd_hole_mask[y0:y1, x0:x1] |= sub_hole > 0
+            elif hole_area_frac >= 0.02:
                 large_hole_mask[y0:y1, x0:x1] |= sub_hole > 0
 
             sub_valid = valid_mask[y0:y1, x0:x1]
@@ -118,7 +122,7 @@ def _inpaint_holes(
                 hole_tone = global_tone
             local_tone_map[y0:y1, x0:x1][sub_hole > 0] = hole_tone
 
-        # Subtle organic wood/floor variation inside large unobserved floor regions (no flat plastic triangle)
+        # Subtle organic variation only inside large non-RGB-D or huge (>=12%) unobserved floor regions
         if np.any(large_hole_mask):
             rng = np.random.default_rng(7919)
             gh_c, gw_c = max(8, h // 32), max(8, w // 32)
@@ -145,18 +149,36 @@ def _inpaint_holes(
         filled = rgb.copy().astype(np.float32)
         filled[hole_bool] = local_tone_map[hole_bool]
 
-        # Smooth tiny boundary seam (distance <= 4 px) with Telea inpainting
-        tiny_seam = (hole_mask * (dist <= 4.0).astype(np.uint8)) * 255
-        if np.any(tiny_seam):
-            bgr = cv2.cvtColor(np.clip(filled, 0, 255).astype(np.uint8), cv2.COLOR_RGB2BGR)
-            inpainted = cv2.cvtColor(
-                cv2.inpaint(bgr, tiny_seam, inpaintRadius=3, flags=cv2.INPAINT_TELEA), cv2.COLOR_BGR2RGB
-            )
-            filled = inpainted.astype(np.float32)
+        # For small/medium RGB-D occluded floor footprints (< 12% area), run Telea directly from
+        # observed borders so travertine tile grout and rug tone continue seamlessly without flat patches
+        if np.any(small_rgbd_hole_mask):
+            small_u8 = small_rgbd_hole_mask.astype(np.uint8) * 255
+            src_bgr = cv2.cvtColor(np.clip(rgb, 0, 255).astype(np.uint8), cv2.COLOR_RGB2BGR)
+            telea_rgb = cv2.cvtColor(
+                cv2.inpaint(src_bgr, small_u8, inpaintRadius=5, flags=cv2.INPAINT_TELEA),
+                cv2.COLOR_BGR2RGB,
+            ).astype(np.float32)
+            # Soften deep Voronoi ridge artifacts (> 10 px from perimeter) while keeping crisp grout entry near edges
+            telea_soft = cv2.GaussianBlur(telea_rgb, (0, 0), sigmaX=4.5)
+            w_soft = np.clip((dist - 6.0) / 14.0, 0.0, 1.0)[..., None]
+            telea_mixed = telea_rgb * (1.0 - w_soft) + telea_soft * w_soft
+            w_ring = (0.78 * np.clip((dist - 10.0) / 30.0, 0.0, 1.0))[..., None]
+            small_blended = telea_mixed * (1.0 - w_ring) + local_tone_map * w_ring
+            filled = np.where(small_rgbd_hole_mask[..., None], small_blended, filled)
 
-        # Softly blend interior of each hole toward its glare-trimmed warm floor tone + organic variation
-        alpha = np.clip((dist - 2.0) / 10.0, 0.0, 1.0)[..., None]
-        filled = np.where(hole_bool[..., None], filled * (1.0 - alpha) + local_tone_map * alpha, filled)
+        # Smooth remaining non-small hole boundary seams (distance <= 4 px) with Telea inpainting
+        rem_hole = hole_bool & (~small_rgbd_hole_mask)
+        if np.any(rem_hole):
+            rem_mask = rem_hole.astype(np.uint8)
+            tiny_seam = (rem_mask * (dist <= 4.0).astype(np.uint8)) * 255
+            if np.any(tiny_seam):
+                bgr = cv2.cvtColor(np.clip(filled, 0, 255).astype(np.uint8), cv2.COLOR_RGB2BGR)
+                inpainted = cv2.cvtColor(
+                    cv2.inpaint(bgr, tiny_seam, inpaintRadius=3, flags=cv2.INPAINT_TELEA), cv2.COLOR_BGR2RGB
+                )
+                filled = inpainted.astype(np.float32)
+            alpha = np.clip((dist - 2.0) / 10.0, 0.0, 1.0)[..., None]
+            filled = np.where(rem_hole[..., None], filled * (1.0 - alpha) + local_tone_map * alpha, filled)
         return np.clip(np.rint(filled), 0, 255).astype(np.uint8)
 
     hole_mask = (~valid_mask).astype(np.uint8) * 255
@@ -341,16 +363,28 @@ def _synthesize_metallic_roughness(
     return mr
 
 
-def _synthesize_wall_ao(shape_hw: tuple[int, int]) -> np.ndarray:
-    """Bake soft floor/ceiling/corner ambient occlusion map (R=G=B=AO)."""
+def _synthesize_wall_ao(shape_hw: tuple[int, int], *, is_ceiling: bool = False) -> np.ndarray:
+    """Bake soft smoothstep floor/ceiling/corner ambient occlusion map (R=G=B=AO)."""
     h, w = shape_hw
     us = np.linspace(0.0, 1.0, w, dtype=np.float32)[None, :]
     vs = np.linspace(0.0, 1.0, h, dtype=np.float32)[:, None]
     edge_u = np.minimum(us, 1.0 - us)
-    edge_v = np.minimum(vs, 1.0 - vs)
-    ao_u = 0.78 + 0.22 * np.clip(edge_u / 0.14, 0.0, 1.0)
-    ao_v = 0.74 + 0.26 * np.clip(edge_v / 0.16, 0.0, 1.0)
-    ao = np.clip(ao_u * ao_v, 0.60, 1.0)
+    tu = np.clip(edge_u / 0.18, 0.0, 1.0)
+    su = tu * tu * (3.0 - 2.0 * tu)
+    ao_u = 0.70 + 0.30 * su
+    if is_ceiling:
+        edge_v = np.minimum(vs, 1.0 - vs)
+        tv = np.clip(edge_v / 0.20, 0.0, 1.0)
+        sv = tv * tv * (3.0 - 2.0 * tv)
+        ao_v = 0.70 + 0.30 * sv
+    else:
+        # glTF v=0 (row 0) is ceiling, v=1 (row h-1) is floor; slightly deeper floor bounce crease
+        t_ceil = np.clip(vs / 0.18, 0.0, 1.0)
+        s_ceil = t_ceil * t_ceil * (3.0 - 2.0 * t_ceil)
+        t_floor = np.clip((1.0 - vs) / 0.22, 0.0, 1.0)
+        s_floor = t_floor * t_floor * (3.0 - 2.0 * t_floor)
+        ao_v = (0.72 + 0.28 * s_ceil) * (0.64 + 0.36 * s_floor)
+    ao = np.clip(ao_u * ao_v, 0.54, 1.0)
     ao_u8 = (ao * 255.0).astype(np.uint8)
     return np.repeat(ao_u8[..., None], 3, axis=-1)
 
@@ -360,21 +394,25 @@ def _synthesize_floor_ao(
     bounds_xz: tuple[float, float, float, float],
     furniture: Sequence[FurnitureGeometry],
 ) -> np.ndarray:
-    """Bake floor border + furniture contact shadow ambient occlusion map."""
+    """Bake soft smoothstep floor border and furniture contact shadow ambient occlusion map."""
     h, w = shape_hw
     x0, x1, z0, z1 = bounds_xz
     xs = np.linspace(x0, x1, w, dtype=np.float32)[None, :]
     zs = np.linspace(z0, z1, h, dtype=np.float32)[:, None]
     d_border = np.minimum(np.minimum(xs - x0, x1 - xs), np.minimum(zs - z0, z1 - zs))
-    ao = 0.76 + 0.24 * np.clip(d_border / 0.48, 0.0, 1.0)
+    tb = np.clip(d_border / 0.56, 0.0, 1.0)
+    sb = tb * tb * (3.0 - 2.0 * tb)
+    ao = 0.68 + 0.32 * sb
     for furn in furniture:
         fcx, _, fcz = furn.center_xyz
         fsx, _, fsz = furn.dimensions_xyz
         dx = np.maximum(np.abs(xs - fcx) - fsx * 0.5, 0.0)
         dz = np.maximum(np.abs(zs - fcz) - fsz * 0.5, 0.0)
         dist = np.sqrt(dx * dx + dz * dz)
-        ao *= 0.66 + 0.34 * np.clip(dist / 0.34, 0.0, 1.0)
-    ao_u8 = (np.clip(ao, 0.48, 1.0) * 255.0).astype(np.uint8)
+        tf = np.clip(dist / 0.38, 0.0, 1.0)
+        sf = tf * tf * (3.0 - 2.0 * tf)
+        ao *= 0.58 + 0.42 * sf
+    ao_u8 = (np.clip(ao, 0.42, 1.0) * 255.0).astype(np.uint8)
     return np.repeat(ao_u8[..., None], 3, axis=-1)
 
 
@@ -444,7 +482,7 @@ def bake_room_pbr_maps(
         base_color=ceil_base,
         normal_map=_synthesize_normal_map(ceil_base, strength=0.9),
         metallic_roughness=_synthesize_metallic_roughness(ceil_base, base_roughness=0.90, base_metallic=0.01),
-        occlusion=_synthesize_wall_ao((c_tex, c_tex)),
+        occlusion=_synthesize_wall_ao((c_tex, c_tex), is_ceiling=True),
         coverage_pct=ceil_cov,
     )
     coverages.append(ceil_cov)

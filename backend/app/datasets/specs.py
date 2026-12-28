@@ -1,4 +1,4 @@
-"""Locked ground-truth room specifications for all three benchmark datasets.
+"""Locked ground-truth room specifications for all four benchmark datasets.
 
 Coordinates strictly follow contracts/CONTRACTS.md:
 - Right-handed Cartesian coordinate system
@@ -139,6 +139,24 @@ def _bedroom_cameras() -> tuple[tuple[tuple[float, float, float], tuple[float, f
         ((-0.45, 1.45, -0.70), (1.70, 0.95, 1.25)),  # 9: center-NW looking at balcony door
         ((0.65, 1.45, 0.75), (-1.65, 0.85, -0.60)),  # 10: center-SE looking at bed & nightstand
         ((-0.65, 1.45, 0.85), (1.35, 1.15, -1.55)),  # 11: center-SW looking at wardrobe & entry
+    )
+
+
+def _corner_studio_cameras() -> tuple[tuple[tuple[float, float, float], tuple[float, float, float]], ...]:
+    # 5.50 x 4.10 x 2.90 m: x in [-2.75, 2.75], z in [-2.05, 2.05], height 2.90
+    return (
+        ((0.15, 1.45, -1.50), (0.15, 1.25, 2.05)),     # 0: N looking S straight at wide south window
+        ((-2.05, 1.45, -1.35), (1.65, 1.10, 1.25)),    # 1: NW corner looking SE across studio & both windows
+        ((1.95, 1.45, -1.45), (-1.40, 1.00, 1.15)),    # 2: NE corner looking SW at lounge & bookcase
+        ((-0.35, 1.45, -0.10), (2.75, 1.25, -0.10)),   # 3: center-W looking E straight at east window & desk
+        ((1.90, 1.45, 1.45), (-1.20, 1.15, -1.25)),    # 4: SE corner looking NW at door, art & bookcase
+        ((0.10, 1.45, 1.45), (0.10, 1.20, -2.05)),     # 5: S looking N at entry door & botanical print
+        ((-1.90, 1.45, 1.45), (1.20, 1.15, -1.15)),    # 6: SW corner looking NE at desk & east window
+        ((1.85, 1.45, 0.15), (-2.75, 1.15, 0.10)),     # 7: E side looking W straight at bookcase & lounge
+        ((-0.90, 1.48, -0.75), (2.35, 1.00, 1.35)),    # 8: center-NW framing corner dual windows
+        ((0.95, 1.48, -0.80), (-1.65, 0.85, 1.15)),    # 9: center-NE framing lounge chair & coffee table
+        ((0.65, 1.48, 0.90), (-1.85, 1.15, -1.45)),    # 10: center-SE looking at NW entry door & bookcase
+        ((-0.80, 1.48, 0.85), (1.90, 1.10, -1.30)),    # 11: center-SW looking at NE architect desk
     )
 
 
@@ -520,8 +538,151 @@ MASTER_BEDROOM = RoomSpec(
 )
 
 
+CORNER_SUNLIT_STUDIO = RoomSpec(
+    dataset_id="corner_sunlit_studio",
+    name="Corner Sunlit Studio",
+    description=(
+        "Dual-aspect sunlit studio with adjacent east and south daylight windows, "
+        "honey-walnut plank floor, architect oak desk, ergonomic lounge chair, "
+        "tall timber bookcase, woven rug, and framed botanical print."
+    ),
+    layout_type="rectangular",
+    floor_polygon_xz=(
+        (-2.75, -2.05),
+        (2.75, -2.05),
+        (2.75, 2.05),
+        (-2.75, 2.05),
+    ),
+    ceiling_height_m=2.90,
+    floor_area_m2=22.55,
+    perimeter_m=19.20,
+    volume_m3=65.40,
+    floor_material="honey_walnut_plank",
+    wall_material="warm_plaster",
+    ceiling_material="matte_ceiling",
+    trim_color_rgb=(0.94, 0.93, 0.90),
+    wall_labels=("North Entry Wall", "East Window Wall", "South Window Wall", "West Bookcase Wall"),
+    openings=(
+        OpeningSpec(
+            opening_id="door_0",
+            opening_type="door",
+            wall_index=0,
+            offset_along_wall_m=0.80,
+            width_m=0.92,
+            height_m=2.12,
+            sill_height_m=0.0,
+            style="paneled_wood",
+        ),
+        OpeningSpec(
+            opening_id="window_0",
+            opening_type="window",
+            wall_index=1,
+            offset_along_wall_m=0.95,
+            width_m=2.10,
+            height_m=1.55,
+            sill_height_m=0.78,
+            style="daylight_mullion",
+        ),
+        OpeningSpec(
+            opening_id="window_1",
+            opening_type="window",
+            wall_index=2,
+            offset_along_wall_m=1.50,
+            width_m=2.30,
+            height_m=1.55,
+            sill_height_m=0.78,
+            style="daylight_mullion",
+        ),
+    ),
+    furniture=(
+        FurnitureSpec(
+            object_id="furniture_desk_0",
+            label="Architect Oak Desk",
+            category="table",
+            center_xyz=(1.40, 0.38, -0.55),
+            dimensions_xyz=(0.82, 0.76, 1.80),
+            yaw_rad=0.0,
+            material="oak_solid",
+            parts=(
+                FurnitureBoxPart((0.0, 0.34, 0.0), (0.82, 0.07, 1.80), "oak_solid"),
+                FurnitureBoxPart((-0.34, -0.02, -0.80), (0.07, 0.68, 0.07), "walnut_dark"),
+                FurnitureBoxPart((0.34, -0.02, -0.80), (0.07, 0.68, 0.07), "walnut_dark"),
+                FurnitureBoxPart((-0.34, -0.02, 0.80), (0.07, 0.68, 0.07), "walnut_dark"),
+                FurnitureBoxPart((0.34, -0.02, 0.80), (0.07, 0.68, 0.07), "walnut_dark"),
+                FurnitureBoxPart((0.0, 0.25, 0.0), (0.64, 0.09, 1.56), "walnut_dark"),
+                FurnitureBoxPart((-0.33, 0.25, 0.0), (0.02, 0.03, 0.18), "brass"),
+            ),
+        ),
+        FurnitureSpec(
+            object_id="furniture_lounge_chair_1",
+            label="Ergonomic Lounge Chair",
+            category="seating",
+            center_xyz=(-0.75, 0.42, 0.85),
+            dimensions_xyz=(0.84, 0.84, 0.84),
+            yaw_rad=0.0,
+            material="accent_sage",
+            parts=(
+                FurnitureBoxPart((0.0, -0.20, 0.0), (0.78, 0.34, 0.74), "accent_sage"),
+                FurnitureBoxPart((0.0, 0.16, 0.27), (0.78, 0.50, 0.18), "accent_sage"),
+                FurnitureBoxPart((-0.35, -0.02, 0.0), (0.09, 0.44, 0.74), "walnut_dark"),
+                FurnitureBoxPart((0.35, -0.02, 0.0), (0.09, 0.44, 0.74), "walnut_dark"),
+                FurnitureBoxPart((0.0, 0.05, -0.04), (0.64, 0.14, 0.56), "cushion_cream"),
+            ),
+        ),
+        FurnitureSpec(
+            object_id="furniture_bookcase_2",
+            label="Tall Timber Bookcase",
+            category="storage",
+            center_xyz=(-2.35, 1.05, -0.20),
+            dimensions_xyz=(0.48, 2.10, 1.85),
+            yaw_rad=0.0,
+            material="walnut_dark",
+            parts=(
+                FurnitureBoxPart((-0.20, 0.0, 0.0), (0.08, 2.10, 1.85), "walnut_dark"),
+                FurnitureBoxPart((0.0, 0.0, -0.89), (0.48, 2.10, 0.07), "walnut_dark"),
+                FurnitureBoxPart((0.0, 0.0, 0.89), (0.48, 2.10, 0.07), "walnut_dark"),
+                FurnitureBoxPart((0.0, 1.01, 0.0), (0.48, 0.07, 1.85), "walnut_dark"),
+                FurnitureBoxPart((0.0, 0.56, 0.0), (0.44, 0.05, 1.72), "oak_solid"),
+                FurnitureBoxPart((0.0, 0.10, 0.0), (0.44, 0.05, 1.72), "oak_solid"),
+                FurnitureBoxPart((0.0, -0.36, 0.0), (0.44, 0.05, 1.72), "oak_solid"),
+                FurnitureBoxPart((0.0, -0.86, 0.0), (0.46, 0.36, 1.76), "walnut_dark"),
+                FurnitureBoxPart((0.08, 0.72, -0.40), (0.24, 0.28, 0.36), "accent_terracotta"),
+                FurnitureBoxPart((0.08, 0.26, 0.32), (0.24, 0.28, 0.42), "cushion_cream"),
+                FurnitureBoxPart((0.08, -0.20, -0.25), (0.24, 0.26, 0.34), "accent_sage"),
+            ),
+        ),
+        FurnitureSpec(
+            object_id="furniture_coffee_table_3",
+            label="Low Oak Table",
+            category="table",
+            center_xyz=(-0.65, 0.23, -0.55),
+            dimensions_xyz=(0.76, 0.46, 1.15),
+            yaw_rad=0.0,
+            material="oak_solid",
+            parts=(
+                FurnitureBoxPart((0.0, 0.18, 0.0), (0.76, 0.08, 1.15), "oak_solid"),
+                FurnitureBoxPart((-0.30, -0.04, -0.46), (0.07, 0.38, 0.07), "walnut_dark"),
+                FurnitureBoxPart((0.30, -0.04, -0.46), (0.07, 0.38, 0.07), "walnut_dark"),
+                FurnitureBoxPart((-0.30, -0.04, 0.46), (0.07, 0.38, 0.07), "walnut_dark"),
+                FurnitureBoxPart((0.30, -0.04, 0.46), (0.07, 0.38, 0.07), "walnut_dark"),
+                FurnitureBoxPart((0.0, -0.10, 0.0), (0.60, 0.04, 0.94), "oak_solid"),
+            ),
+        ),
+    ),
+    wall_art=(
+        WallArtSpec(wall_index=0, offset_along_wall_m=3.65, center_y_m=1.64, width_m=0.88, height_m=1.10, palette="botanical_sage"),
+        WallArtSpec(wall_index=3, offset_along_wall_m=0.72, center_y_m=1.60, width_m=0.76, height_m=0.92, palette="minimal_ochre"),
+    ),
+    rugs=(
+        RugSpec(center_xz=(-0.65, 0.35), size_xz=(2.20, 2.45), material="woven_rug_cream"),
+    ),
+    camera_positions=_corner_studio_cameras(),
+)
+
+
 ALL_ROOM_SPECS: dict[str, RoomSpec] = {
     MODERN_LIVING_ROOM.dataset_id: MODERN_LIVING_ROOM,
     L_SHAPED_KITCHEN.dataset_id: L_SHAPED_KITCHEN,
     MASTER_BEDROOM.dataset_id: MASTER_BEDROOM,
+    CORNER_SUNLIT_STUDIO.dataset_id: CORNER_SUNLIT_STUDIO,
 }

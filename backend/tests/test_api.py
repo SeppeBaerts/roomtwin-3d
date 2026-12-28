@@ -32,15 +32,15 @@ def test_health_and_datasets_endpoints(datasets_root: Path, tmp_path: Path) -> N
         assert rh.status_code == 200
         h = rh.json()
         assert h["status"] == "ok"
-        assert h["datasets_available"] == 3
+        assert h["datasets_available"] == 4
         assert set(h["supported_modes"]) == {"lidar_rgbd", "arcore_depth", "rgb_only"}
 
         rd = client.get("/api/datasets")
         assert rd.status_code == 200
         ds_list = rd.json()["datasets"]
-        assert len(ds_list) == 3
+        assert len(ds_list) == 4
         ids = {d["dataset_id"] for d in ds_list}
-        assert ids == {"modern_living_room", "l_shaped_kitchen", "master_bedroom"}
+        assert ids == {"modern_living_room", "l_shaped_kitchen", "master_bedroom", "corner_sunlit_studio"}
 
         # Frame serving accepts both stem and .jpg
         rf1 = client.get("/api/datasets/modern_living_room/frames/frame_000")

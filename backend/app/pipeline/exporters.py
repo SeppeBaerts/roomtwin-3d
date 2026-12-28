@@ -319,6 +319,212 @@ def _make_oriented_box_geometry(
     return world_pos.astype(np.float32), world_nrm.astype(np.float32), uvs, idxs
 
 
+def _make_cylinder_geometry(
+    center: tuple[float, float, float],
+    radius_top: float,
+    radius_bot: float,
+    height: float,
+    segments: int = 12,
+    cap_top: bool = True,
+    cap_bot: bool = True,
+    uv_scale_m: float = 0.5,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Return outward-facing (positions, normals, uvs, indices) for a Y-aligned cylinder or frustum."""
+    cx, cy, cz = center
+    rt = max(float(radius_top), 0.002)
+    rb = max(float(radius_bot), 0.002)
+    hh = max(float(height), 0.002) * 0.5
+    segs = max(6, int(segments))
+    inv_s = 1.0 / max(float(uv_scale_m), 0.10)
+
+    pos_l: list[list[float]] = []
+    nrm_l: list[list[float]] = []
+    uv_l: list[list[float]] = []
+    idx_l: list[int] = []
+
+    slope_y = (rb - rt) / max(height, 1e-4)
+    side_base = 0
+    for i in range(segs + 1):
+        u_frac = float(i) / float(segs)
+        ang = u_frac * 2.0 * math.pi
+        ca, sa = math.cos(ang), math.sin(ang)
+        nlen = math.sqrt(1.0 + slope_y * slope_y)
+        nx, ny, nz = ca / nlen, slope_y / nlen, sa / nlen
+        u_coord = u_frac * math.pi * (rt + rb) * inv_s
+        # Bottom vertex (v=height*inv_s), top vertex (v=0)
+        pos_l.append([cx + rb * ca, cy - hh, cz + rb * sa])
+        nrm_l.append([nx, ny, nz])
+        uv_l.append([u_coord, height * inv_s])
+        pos_l.append([cx + rt * ca, cy + hh, cz + rt * sa])
+        nrm_l.append([nx, ny, nz])
+        uv_l.append([u_coord, 0.0])
+
+    for i in range(segs):
+        b0 = side_base + i * 2
+        t0 = b0 + 1
+        b1 = b0 + 2
+        t1 = b0 + 3
+        # Outward CCW looking from outside (+r) toward origin
+        idx_l.extend([b0, t0, t1, b0, t1, b1])
+
+    if cap_top and rt > 0.003:
+        c_idx = len(pos_l)
+        pos_l.append([cx, cy + hh, cz])
+        nrm_l.append([0.0, 1.0, 0.0])
+        uv_l.append([0.5, 0.5])
+        ring_start = len(pos_l)
+        for i in range(segs + 1):
+            ang = (float(i) / float(segs)) * 2.0 * math.pi
+            ca, sa = math.cos(ang), math.sin(ang)
+            pos_l.append([cx + rt * ca, cy + hh, cz + rt * sa])
+            nrm_l.append([0.0, 1.0, 0.0])
+            uv_l.append([0.5 + 0.5 * ca, 0.5 + 0.5 * sa])
+        for i in range(segs):
+            idx_l.extend([c_idx, ring_start + i + 1, ring_start + i])
+
+    if cap_bot and rb > 0.003:
+        c_idx = len(pos_l)
+        pos_l.append([cx, cy - hh, cz])
+        nrm_l.append([0.0, -1.0, 0.0])
+        uv_l.append([0.5, 0.5])
+        ring_start = len(pos_l)
+        for i in range(segs + 1):
+            ang = (float(i) / float(segs)) * 2.0 * math.pi
+            ca, sa = math.cos(ang), math.sin(ang)
+            pos_l.append([cx + rb * ca, cy - hh, cz + rb * sa])
+            nrm_l.append([0.0, -1.0, 0.0])
+            uv_l.append([0.5 + 0.5 * ca, 0.5 + 0.5 * sa])
+        for i in range(segs):
+            idx_l.extend([c_idx, ring_start + i, ring_start + i + 1])
+
+    return (
+        np.asarray(pos_l, dtype=np.float32),
+        np.asarray(nrm_l, dtype=np.float32),
+        np.asarray(uv_l, dtype=np.float32),
+        np.asarray(idx_l, dtype=np.uint32),
+    )
+
+
+def _make_sphere_geometry(
+    center: tuple[float, float, float],
+    radius: float,
+    lat_segs: int = 8,
+    lon_segs: int = 12,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Return smooth outward-facing UV sphere geometry for warm alabaster pendant globes."""
+    cx, cy, cz = center
+    r = max(float(radius), 0.005)
+    lats = max(4, int(lat_segs))
+    lons = max(6, int(lon_segs))
+    pos_l: list[list[float]] = []
+    nrm_l: list[list[float]] = []
+    uv_l: list[list[float]] = []
+    idx_l: list[int] = []
+
+    for iy in range(lats + 1):
+        vf = float(iy) / float(lats)
+        phi = vf * math.pi
+        sp, cp = math.sin(phi), math.cos(phi)
+        for ix in range(lons + 1):
+            uf = float(ix) / float(lons)
+            theta = uf * 2.0 * math.pi
+            nx = sp * math.cos(theta)
+            ny = cp
+            nz = sp * math.sin(theta)
+            pos_l.append([cx + r * nx, cy + r * ny, cz + r * nz])
+            nrm_l.append([nx, ny, nz])
+            uv_l.append([uf, vf])
+
+    stride = lons + 1
+    for iy in range(lats):
+        for ix in range(lons):
+            a = iy * stride + ix
+            b = a + 1
+            c = a + stride + 1
+            d = a + stride
+            if iy != 0:
+                idx_l.extend([a, b, c])
+            if iy != lats - 1:
+                idx_l.extend([a, c, d])
+
+    return (
+        np.asarray(pos_l, dtype=np.float32),
+        np.asarray(nrm_l, dtype=np.float32),
+        np.asarray(uv_l, dtype=np.float32),
+        np.asarray(idx_l, dtype=np.uint32),
+    )
+
+
+def _make_pleated_curtain_geometry(
+    center_base_y: tuple[float, float, float],
+    tangent: tuple[float, float, float],
+    inward_normal: tuple[float, float, float],
+    width_m: float,
+    height_m: float,
+    pleats: int = 3,
+    pleat_depth_m: float = 0.028,
+    cols: int = 12,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Return single-sided inward-facing pleated vertical drape panel geometry."""
+    cx, y_bot, cz = center_base_y
+    t_vec = np.asarray(tangent, dtype=np.float32)
+    t_vec = t_vec / max(float(np.linalg.norm(t_vec)), 1e-6)
+    y_vec = np.array([0.0, 1.0, 0.0], dtype=np.float32)
+    n_vec = np.asarray(inward_normal, dtype=np.float32)
+    n_vec = n_vec / max(float(np.linalg.norm(n_vec)), 1e-6)
+    if float(np.dot(np.cross(t_vec, y_vec), n_vec)) < 0.0:
+        t_vec = -t_vec
+
+    hw = max(float(width_m), 0.06) * 0.5
+    h = max(float(height_m), 0.20)
+    nc = max(6, int(cols))
+    pos_l: list[list[float]] = []
+    nrm_l: list[list[float]] = []
+    uv_l: list[list[float]] = []
+    idx_l: list[int] = []
+
+    freq = float(pleats) * 2.0 * math.pi
+    for row_i, y_off in enumerate((0.0, h)):
+        v_coord = 1.0 if row_i == 0 else 0.0
+        # Slight relaxed fullness flare toward bottom hem
+        amp = pleat_depth_m * (1.12 if row_i == 0 else 0.88)
+        for ci in range(nc + 1):
+            u_frac = float(ci) / float(nc)
+            u_m = (u_frac - 0.5) * (2.0 * hw)
+            phase = u_frac * freq
+            n_off = amp * (0.5 + 0.5 * math.sin(phase))
+            d_wave = (amp * 0.5 * freq / max(width_m, 0.06)) * math.cos(phase)
+            pt = np.array([cx, y_bot + y_off, cz], dtype=np.float32) + t_vec * u_m + n_vec * n_off
+            # Softly tilt normal with pleat fold (weight clamped so folds stay silky-soft)
+            rn = n_vec - t_vec * (float(np.clip(d_wave, -0.85, 0.85)) * 0.55)
+            rn = rn / max(float(np.linalg.norm(rn)), 1e-6)
+            pos_l.append([float(pt[0]), float(pt[1]), float(pt[2])])
+            nrm_l.append([float(rn[0]), float(rn[1]), float(rn[2])])
+            uv_l.append([u_frac * width_m * 1.4, v_coord * h * 0.9])
+
+    stride = nc + 1
+    for ci in range(nc):
+        b0 = ci
+        b1 = ci + 1
+        t0 = stride + ci
+        t1 = stride + ci + 1
+        # Verify outward inward-normal CCW winding
+        p0 = np.asarray(pos_l[b0], dtype=np.float32)
+        p1 = np.asarray(pos_l[b1], dtype=np.float32)
+        p2 = np.asarray(pos_l[t1], dtype=np.float32)
+        if float(np.dot(np.cross(p1 - p0, p2 - p0), n_vec)) >= 0.0:
+            idx_l.extend([b0, b1, t1, b0, t1, t0])
+        else:
+            idx_l.extend([b0, t1, b1, b0, t0, t1])
+
+    return (
+        np.asarray(pos_l, dtype=np.float32),
+        np.asarray(nrm_l, dtype=np.float32),
+        np.asarray(uv_l, dtype=np.float32),
+        np.asarray(idx_l, dtype=np.uint32),
+    )
+
+
 def _tileable_value_noise(size: int, grid_u: int, grid_v: int, seed: int) -> np.ndarray:
     """Generate smooth periodic tileable 2D value noise in [0, 1] using quintic smoothstep."""
     rng = np.random.default_rng(seed)
@@ -746,6 +952,7 @@ class _GLBBuilder:
         metallic: float = 0.04,
         alpha_blend: bool = False,
         double_sided: bool = False,
+        emissive_factor: tuple[float, float, float] | None = None,
     ) -> int:
         mat: dict[str, Any] = {
             "name": name,
@@ -758,6 +965,8 @@ class _GLBBuilder:
         }
         if alpha_blend:
             mat["alphaMode"] = "BLEND"
+        if emissive_factor is not None:
+            mat["emissiveFactor"] = [round(float(c), 4) for c in emissive_factor]
         idx = len(self._materials)
         self._materials.append(mat)
         return idx
@@ -1121,6 +1330,25 @@ def _export_room_glb(scene: RoomScene, out_path: Path, measurements: dict[str, A
     door_panel_mat = builder.add_procedural_pbr_material("door_walnut_panel", "wood", (96, 65, 43), roughness=0.50, metallic=0.04)
     handle_brass_mat = builder.add_procedural_pbr_material("door_handle_brass", "metal", (204, 174, 102), roughness=0.28, metallic=0.86)
 
+    curtain_linen_mat = builder.add_procedural_pbr_material(
+        "window_curtain_linen",
+        "fabric",
+        (238, 234, 226),
+        roughness=0.90,
+        metallic=0.0,
+        double_sided=False,
+    )
+    fixture_brass_mat = builder.add_procedural_pbr_material(
+        "fixture_brass",
+        "metal",
+        (78, 66, 50),
+        roughness=0.32,
+        metallic=0.84,
+        double_sided=False,
+    )
+    wall_by_id = {w.wall_id: w for w in scene.walls}
+    curtain_idx = 0
+
     for op in scene.openings:
         tx, _, tz = op.tangent
         nx, _, nz = op.inward_normal
@@ -1131,11 +1359,11 @@ def _export_room_glb(scene: RoomScene, out_path: Path, measurements: dict[str, A
         if op.opening_type == "window":
             w_prims = []
             # Single-sided inward-facing daylight sky backing plane (named window_sky_* for mood tinting & cutaway)
-            # Tuck edges 1.5 cm wider and below sill top behind the solid casing/sill so zero wall sliver shows
-            sky_push = 0.005
+            # Tuck edges cleanly behind the solid casing/sill so zero wall/foliage sliver shows
+            sky_push = 0.006
             sky_hw = max(0.05, hw - 0.005)
-            sky_bot = cy - hh - 0.005
-            sky_top = cy + hh - 0.005
+            sky_bot = max(0.01, cy - hh - 0.024)
+            sky_top = min(ceil_h - 0.01, cy + hh - 0.004)
             sp0 = np.array([cx - tx * sky_hw + nx * sky_push, sky_bot, cz - tz * sky_hw + nz * sky_push], dtype=np.float32)
             sp1 = np.array([cx + tx * sky_hw + nx * sky_push, sky_bot, cz + tz * sky_hw + nz * sky_push], dtype=np.float32)
             sp2 = np.array([cx + tx * sky_hw + nx * sky_push, sky_top, cz + tz * sky_hw + nz * sky_push], dtype=np.float32)
@@ -1174,8 +1402,8 @@ def _export_room_glb(scene: RoomScene, out_path: Path, measurements: dict[str, A
                 ((cx + tx * (hw - frame_w * 0.5) + nx * fd_off, cy, cz + tz * (hw - frame_w * 0.5) + nz * fd_off), (frame_w, op.height_m + frame_w * 0.6, frame_d), casing_mat),
                 # Top header
                 ((cx + nx * fd_off, cy + hh + frame_w * 0.25, cz + nz * fd_off), (op.width_m + frame_w * 0.8, frame_w, frame_d), casing_mat),
-                # Protruding 3D window sill
-                ((cx + nx * 0.036, cy - hh - 0.015, cz + nz * 0.036), (op.width_m + 0.09, 0.032, 0.072), casing_mat),
+                # Protruding 3D window sill (seals bottom sky edge cleanly with zero bleed)
+                ((cx + nx * 0.038, cy - hh - 0.008, cz + nz * 0.038), (op.width_m + 0.095, 0.040, 0.076), casing_mat),
                 # Central vertical mullion & horizontal transom mullion
                 ((cx + nx * 0.016, cy, cz + nz * 0.016), (0.028, op.height_m - frame_w, 0.024), mullion_mat),
                 ((cx + nx * 0.016, cy + hh * 0.18, cz + nz * 0.016), (op.width_m - frame_w, 0.026, 0.024), mullion_mat),
@@ -1212,6 +1440,73 @@ def _export_room_glb(scene: RoomScene, out_path: Path, measurements: dict[str, A
                 "sill_height_m": op.sill_height_m,
             }
             children.append(builder.add_multipart_mesh_node(op.opening_id, w_prims, extras=extras))
+
+            # Soft pleated architectural window drapes & brass rod (tied to parent wall_id for cutaway)
+            parent_wall = wall_by_id.get(op.wall_id)
+            if parent_wall is not None and op.width_m >= 0.65:
+                wx0, wz0 = parent_wall.start_xz
+                wlen = parent_wall.length_m
+                u_win_l = op.offset_along_wall_m
+                u_win_r = op.offset_along_wall_m + op.width_m
+                drape_w = 0.24
+                overlap = 0.055
+                rod_y = min(ceil_h - 0.08, cy + hh + 0.14)
+                drape_bot = 0.02 if op.sill_height_m <= 0.88 else max(0.02, op.sill_height_m - 0.10)
+                drape_h = max(0.45, rod_y - drape_bot)
+                c_push = 0.062
+
+                c_prims = []
+                panel_spans = [
+                    (max(0.04, u_win_l + overlap - drape_w), min(wlen - 0.04, u_win_l + overlap)),
+                    (max(0.04, u_win_r - overlap), min(wlen - 0.04, u_win_r - overlap + drape_w)),
+                ]
+                rod_u0 = max(0.03, panel_spans[0][0] - 0.03)
+                rod_u1 = min(wlen - 0.03, panel_spans[1][1] + 0.03)
+                if rod_u1 - rod_u0 >= 0.45:
+                    rod_mid = 0.5 * (rod_u0 + rod_u1)
+                    rc = (
+                        wx0 + tx * rod_mid + nx * (c_push + 0.012),
+                        rod_y,
+                        wz0 + tz * rod_mid + nz * (c_push + 0.012),
+                    )
+                    rp, rn, ru, ri = _make_oriented_box_geometry(
+                        rc, op.tangent, op.inward_normal, (rod_u1 - rod_u0, 0.018, 0.018), uv_scale_m=0.8
+                    )
+                    c_prims.append((rp, rn, ru, ri, fixture_brass_mat))
+                    vert_total += len(rp)
+                    tri_total += len(ri) // 3
+
+                for p_u0, p_u1 in panel_spans:
+                    pw = p_u1 - p_u0
+                    if pw < 0.09:
+                        continue
+                    pm = 0.5 * (p_u0 + p_u1)
+                    pc = (
+                        wx0 + tx * pm + nx * c_push,
+                        drape_bot,
+                        wz0 + tz * pm + nz * c_push,
+                    )
+                    cp, cn, cu, ci = _make_pleated_curtain_geometry(
+                        pc, op.tangent, op.inward_normal, pw, drape_h, pleats=3, pleat_depth_m=0.026, cols=12
+                    )
+                    c_prims.append((cp, cn, cu, ci, curtain_linen_mat))
+                    vert_total += len(cp)
+                    tri_total += len(ci) // 3
+
+                if c_prims:
+                    curtain_name = f"trim_curtain_{op.wall_id}_{curtain_idx}"
+                    children.append(
+                        builder.add_multipart_mesh_node(
+                            curtain_name,
+                            c_prims,
+                            extras={
+                                "entity_type": "curtain",
+                                "wall_id": op.wall_id,
+                                "opening_id": op.opening_id,
+                            },
+                        )
+                    )
+                    curtain_idx += 1
         else:
             d_prims = []
             jamb_w = 0.065
@@ -1322,6 +1617,188 @@ def _export_room_glb(scene: RoomScene, out_path: Path, measurements: dict[str, A
                 },
             )
         )
+
+    # 7. Architectural Interior Light Fixtures (pendants, nightstand table lamps, sofa/studio floor lamp)
+    # Dedicated warm 2700K emissive alabaster glass material modulated by mood presets in web viewer
+    lamp_bulb_mat = builder.add_solid_material(
+        "interior_lamp_bulb",
+        (1.0, 0.93, 0.78, 1.0),
+        roughness=0.26,
+        metallic=0.0,
+        double_sided=False,
+        emissive_factor=(0.95, 0.76, 0.46),
+    )
+
+    def _pt_in_poly_xz(px: float, pz: float) -> bool:
+        inside = False
+        n_p = len(poly)
+        for i in range(n_p):
+            ax, az = poly[i]
+            bx, bz = poly[(i + 1) % n_p]
+            if (az > pz) != (bz > pz):
+                denom = (bz - az) if abs(bz - az) > 1e-9 else 1e-9
+                if px < ax + (pz - az) * (bx - ax) / denom:
+                    inside = not inside
+        return inside
+
+    def _is_clear_floor_spot(px: float, pz: float, margin_wall: float = 0.24, margin_furn: float = 0.16) -> bool:
+        if not _pt_in_poly_xz(px, pz):
+            return False
+        for w in scene.walls:
+            wx1, wz1 = w.start_xz
+            wx2, wz2 = w.end_xz
+            edx, edz = wx2 - wx1, wz2 - wz1
+            elen2 = edx * edx + edz * edz
+            t = 0.0 if elen2 < 1e-9 else max(0.0, min(1.0, ((px - wx1) * edx + (pz - wz1) * edz) / elen2))
+            if math.hypot(px - (wx1 + t * edx), pz - (wz1 + t * edz)) < margin_wall:
+                return False
+        for other in scene.furniture:
+            ocx, _, ocz = other.center_xyz
+            osx, _, osz = other.dimensions_xyz
+            if abs(px - ocx) < osx * 0.5 + margin_furn and abs(pz - ocz) < osz * 0.5 + margin_furn:
+                return False
+        return True
+
+    pendant_idx = 0
+    table_lamp_idx = 0
+    floor_lamp_idx = 0
+
+    for furn in scene.furniture:
+        fcx, fcy, fcz = furn.center_xyz
+        fsx, fsy, fsz = furn.dimensions_xyz
+        furn_top_y = fcy + fsy * 0.5
+        oid = furn.object_id.lower()
+        cat = furn.category.lower()
+
+        # 7a. Ceiling-mounted architectural pendants over kitchen islands, dining tables, or desks
+        is_pendant_host = (
+            cat == "island"
+            or "island" in oid
+            or "dining_table" in oid
+            or furn.label.lower() == "dining table"
+            or "desk" in oid
+        )
+        if is_pendant_host and ceil_h >= 2.10:
+            drop_len = min(0.62, max(0.32, ceil_h - (furn_top_y + 0.68)))
+            stem_bot_y = ceil_h - drop_len
+            globe_y = stem_bot_y - 0.065
+            major_x = fsx >= fsz
+            major_span = fsx if major_x else fsz
+            if major_span >= 1.40:
+                offs = (-min(0.46, major_span * 0.24), min(0.46, major_span * 0.24))
+            else:
+                offs = (0.0,)
+            p_prims = []
+            for off in offs:
+                lx = fcx + (off if major_x else 0.0)
+                lz = fcz + (0.0 if major_x else off)
+                # Canopy disc at ceiling
+                for gp, gn, gu, gi, gmat in (
+                    (*_make_cylinder_geometry((lx, ceil_h - 0.015, lz), 0.065, 0.065, 0.030, segments=12), fixture_brass_mat),
+                    (*_make_cylinder_geometry((lx, ceil_h - drop_len * 0.5, lz), 0.010, 0.010, drop_len, segments=8, cap_top=False, cap_bot=False), fixture_brass_mat),
+                    (*_make_cylinder_geometry((lx, stem_bot_y + 0.012, lz), 0.032, 0.130, 0.068, segments=12), fixture_brass_mat),
+                    (*_make_sphere_geometry((lx, globe_y, lz), 0.105, lat_segs=8, lon_segs=12), lamp_bulb_mat),
+                ):
+                    p_prims.append((gp, gn, gu, gi, gmat))
+                    vert_total += len(gp)
+                    tri_total += len(gi) // 3
+            children.append(
+                builder.add_multipart_mesh_node(
+                    f"fixture_pendant_{pendant_idx}",
+                    p_prims,
+                    extras={
+                        "entity_type": "fixture",
+                        "fixture_type": "pendant",
+                        "mount": "ceiling",
+                        "parent_furniture_id": furn.object_id,
+                    },
+                )
+            )
+            pendant_idx += 1
+
+        # 7b. Sculpted warm table lamps on detected nightstands
+        if cat == "nightstand" or "nightstand" in oid:
+            t_prims = []
+            base_h = 0.026
+            stem_h = 0.21
+            shade_h = 0.17
+            for gp, gn, gu, gi, gmat in (
+                (*_make_cylinder_geometry((fcx, furn_top_y + base_h * 0.5, fcz), 0.070, 0.078, base_h, segments=12), fixture_brass_mat),
+                (*_make_cylinder_geometry((fcx, furn_top_y + base_h + stem_h * 0.5, fcz), 0.012, 0.014, stem_h, segments=8, cap_top=False, cap_bot=False), fixture_brass_mat),
+                (*_make_cylinder_geometry((fcx, furn_top_y + base_h + stem_h + shade_h * 0.35, fcz), 0.112, 0.132, shade_h, segments=12), lamp_bulb_mat),
+                (*_make_cylinder_geometry((fcx, furn_top_y + base_h + stem_h + shade_h * 0.35 + shade_h * 0.5 + 0.008, fcz), 0.020, 0.026, 0.016, segments=8), fixture_brass_mat),
+            ):
+                t_prims.append((gp, gn, gu, gi, gmat))
+                vert_total += len(gp)
+                tri_total += len(gi) // 3
+            children.append(
+                builder.add_multipart_mesh_node(
+                    f"fixture_lamp_table_{table_lamp_idx}",
+                    t_prims,
+                    extras={
+                        "entity_type": "fixture",
+                        "fixture_type": "table_lamp",
+                        "mount": "furniture",
+                        "parent_furniture_id": furn.object_id,
+                    },
+                )
+            )
+            table_lamp_idx += 1
+
+    # 7c. Sleek brass-and-alabaster floor lamp tucked gracefully beside detected sofa (or armchair fallback)
+    floor_lamp_host = next(
+        (f for f in scene.furniture if "sofa" in f.object_id.lower()),
+        None,
+    )
+    if floor_lamp_host is None:
+        floor_lamp_host = next(
+            (f for f in scene.furniture if "armchair" in f.object_id.lower() or f.category.lower() == "seating"),
+            None,
+        )
+    if floor_lamp_host is not None and floor_lamp_idx == 0:
+        hcx, _, hcz = floor_lamp_host.center_xyz
+        hsx, _, hsz = floor_lamp_host.dimensions_xyz
+        hx_off = hsx * 0.5 + 0.28
+        hz_off = hsz * 0.5 + 0.28
+        candidates = [
+            (hcx, hcz - hz_off),
+            (hcx, hcz + hz_off),
+            (hcx - hx_off, hcz),
+            (hcx + hx_off, hcz),
+            (hcx + hx_off * 0.85, hcz - hz_off * 0.85),
+            (hcx - hx_off * 0.85, hcz - hz_off * 0.85),
+            (hcx + hx_off * 0.85, hcz + hz_off * 0.85),
+            (hcx - hx_off * 0.85, hcz + hz_off * 0.85),
+        ]
+        chosen_spot = next(((px, pz) for px, pz in candidates if _is_clear_floor_spot(px, pz)), None)
+        if chosen_spot is not None:
+            lx, lz = chosen_spot
+            pole_h = min(1.46, max(1.18, ceil_h - 0.65))
+            shade_h = 0.27
+            shade_y = pole_h + 0.02
+            fl_prims = []
+            for gp, gn, gu, gi, gmat in (
+                (*_make_cylinder_geometry((lx, 0.016, lz), 0.135, 0.145, 0.032, segments=14), fixture_brass_mat),
+                (*_make_cylinder_geometry((lx, 0.032 + pole_h * 0.5, lz), 0.012, 0.014, pole_h, segments=8, cap_top=False, cap_bot=False), fixture_brass_mat),
+                (*_make_cylinder_geometry((lx, shade_y, lz), 0.155, 0.185, shade_h, segments=14), lamp_bulb_mat),
+                (*_make_cylinder_geometry((lx, shade_y + shade_h * 0.5 + 0.008, lz), 0.024, 0.030, 0.016, segments=10), fixture_brass_mat),
+            ):
+                fl_prims.append((gp, gn, gu, gi, gmat))
+                vert_total += len(gp)
+                tri_total += len(gi) // 3
+            children.append(
+                builder.add_multipart_mesh_node(
+                    f"fixture_lamp_floor_{floor_lamp_idx}",
+                    fl_prims,
+                    extras={
+                        "entity_type": "fixture",
+                        "fixture_type": "floor_lamp",
+                        "mount": "floor",
+                        "parent_furniture_id": floor_lamp_host.object_id,
+                    },
+                )
+            )
+            floor_lamp_idx += 1
 
     glb_bytes = builder.build(
         root_name="room_root",

@@ -59,6 +59,7 @@ def test_ground_truth_matches_locked_contract_tables(datasets_root: Path) -> Non
         "modern_living_room": (22.68, 19.20, 2.80, 4, 2, 4, "rectangular"),
         "l_shaped_kitchen": (21.80, 20.40, 2.70, 6, 2, 4, "l_shaped"),
         "master_bedroom": (18.72, 17.40, 2.65, 4, 2, 4, "rectangular"),
+        "corner_sunlit_studio": (22.55, 19.20, 2.90, 4, 3, 4, "rectangular"),
     }
     for ds_id, (area, perim, height, walls, openings, furn, layout) in expected.items():
         gt = json.loads((datasets_root / ds_id / "ground_truth.json").read_text(encoding="utf-8"))
