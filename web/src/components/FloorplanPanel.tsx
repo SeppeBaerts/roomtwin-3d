@@ -1,6 +1,12 @@
 import { useEffect, useRef, useState, type MouseEvent } from 'react';
 import type { RoomMeasurements, UnitSystem, Vec2 } from '../types/contracts';
-import { isPointInPolygonXZ, polygonBoundsXZ, shouldShowFloorplanLabel } from '../utils/geometry';
+import {
+  getFloorplanFurnitureLabel,
+  getFloorplanVerticalWallOffsetM,
+  isPointInPolygonXZ,
+  polygonBoundsXZ,
+  shouldShowFloorplanLabel,
+} from '../utils/geometry';
 import { formatArea, formatLength } from '../utils/units';
 import { MinusIcon, PlusIcon, ResetIcon } from './Icons';
 
@@ -45,7 +51,7 @@ export function FloorplanPanel({
   }, []);
 
   const bounds = polygonBoundsXZ(measurements.floor_polygon_xz);
-  const padding = 1.05;
+  const padding = 1.16;
   const viewW = bounds.width + padding * 2;
   const viewH = bounds.depth + padding * 2;
   const minX = bounds.minX - padding;
@@ -192,13 +198,17 @@ export function FloorplanPanel({
               const [wx, , wz] = item.dimensions_xyz;
               const deg = (item.yaw_rad * 180) / Math.PI;
               const isSelected = selectedEntity === item.mesh_node_name;
-              const showLabel = shouldShowFloorplanLabel(wx, wz, pxPerMeter, 42, 18);
-              const rawText = item.category || item.label;
-              const maxFontForWidth = (wx * 0.88) / Math.max(1, rawText.length * 0.6);
-              const baseFont = Math.min(0.15, Math.max(0.085, Math.min(wx, wz) * 0.22));
-              const fontSize = Math.min(baseFont, maxFontForWidth);
+              const showLabel = shouldShowFloorplanLabel(wx, wz, pxPerMeter, 28, 14);
+              const shortLabel = getFloorplanFurnitureLabel(item);
+              const maxFontForWidth = (wx * 0.9) / Math.max(1, shortLabel.length * 0.56);
+              const maxFontForHeight = wz * 0.42;
+              const baseFont = Math.min(0.16, Math.max(0.085, Math.min(wx, wz) * 0.25));
+              const fontSize = Math.min(baseFont, maxFontForWidth, maxFontForHeight);
               const fitsCleanly =
-                showLabel && fontSize >= 0.08 && rawText.length * fontSize * 0.58 <= wx * 0.92;
+                showLabel &&
+                shortLabel.length > 0 &&
+                fontSize >= 0.068 &&
+                shortLabel.length * fontSize * 0.56 <= wx * 0.96;
               return (
                 <g
                   key={item.object_id}
@@ -225,11 +235,12 @@ export function FloorplanPanel({
                       x={0}
                       y={fontSize * 0.34}
                       textAnchor="middle"
-                      fill="#6e6a63"
+                      fill="#57534d"
                       fontSize={fontSize}
-                      fontFamily="ui-monospace, SFMono-Regular, monospace"
+                      fontWeight={500}
+                      fontFamily="ui-sans-serif, system-ui, -apple-system, sans-serif"
                     >
-                      {rawText}
+                      {shortLabel}
                     </text>
                   ) : null}
                 </g>
@@ -244,7 +255,9 @@ export function FloorplanPanel({
               const nx = wall.inward_normal[0];
               const nz = wall.inward_normal[2];
               const isVerticalWall = Math.abs(nx) > Math.abs(nz);
-              const outwardOffset = isVerticalWall ? 0.64 : 0.4;
+              const outwardOffset = isVerticalWall
+                ? getFloorplanVerticalWallOffsetM(pxPerMeter, 0.64, 6)
+                : 0.42;
               const lx = mx - nx * outwardOffset;
               const lz = mz - nz * outwardOffset;
               const isSelected = selectedEntity === wall.mesh_node_name;

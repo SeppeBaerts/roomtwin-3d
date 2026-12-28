@@ -106,6 +106,18 @@ export function computeContainedVerticalFovDeg(
 }
 
 /**
+ * Returns the recommended initial Photo Match framing mode for the viewport size.
+ * Portrait phones (< 640px or height > width) default to 'contain' (Fit) so users
+ * see the full uncropped 4:3 photograph aligned 1:1 with the 3D twin.
+ */
+export function getDefaultPhotoFitMode(width: number, height: number): 'cover' | 'contain' {
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
+    return 'cover';
+  }
+  return width < height || width < 640 ? 'contain' : 'cover';
+}
+
+/**
  * Parses a row-major 16-element camera-to-world matrix (T_world_cam) in right-handed
  * Y-up meters (+X right, +Y up, -Z forward) into Three.js camera transform components.
  */
@@ -699,6 +711,35 @@ export function computeHeroFpvViewpoints(
     return text.includes('cabinet') || text.includes('counter') || text.includes('fridge') || text.includes('range') || text.includes('stove');
   });
 
+  const diningItems = furniture.filter((item) => {
+    const text = `${item.label} ${item.category} ${item.object_id}`.toLowerCase();
+    return text.includes('dining');
+  });
+
+  // Slightly widen kitchen framing toward dining alcove + island + sunlit window so island countertop fills <= 25%
+  let effFocal: Vec3 = focal;
+  if (islandItems.length > 0) {
+    let fx = focal[0];
+    let fy = focal[1];
+    let fz = focal[2];
+    if (diningItems.length > 0) {
+      fx = fx * 0.7 + diningItems[0].center_xyz[0] * 0.3;
+      fz = fz * 0.7 + diningItems[0].center_xyz[2] * 0.3;
+    }
+    if (primaryWindow) {
+      fx = fx * 0.78 + primaryWindow.center_xyz[0] * 0.22;
+      fz = fz * 0.78 + primaryWindow.center_xyz[2] * 0.22;
+      fy = Math.max(fy, Math.min(1.42, (fy + primaryWindow.center_xyz[1]) * 0.52));
+    } else {
+      fy = Math.max(fy, 1.2);
+    }
+    effFocal = [
+      Math.max(bounds.minX + 0.4, Math.min(bounds.maxX - 0.4, fx)),
+      fy,
+      Math.max(bounds.minZ + 0.4, Math.min(bounds.maxZ - 0.4, fz)),
+    ];
+  }
+
   const evaluateCandidates = (
     minWallMargin: number,
     minFurnClearance: number,
@@ -719,8 +760,8 @@ export function computeHeroFpvViewpoints(
         if (islandClear < minIslandClearance) continue;
       }
 
-      const dx = focal[0] - cx;
-      const dz = focal[2] - cz;
+      const dx = effFocal[0] - cx;
+      const dz = effFocal[2] - cz;
       const distToFocal = Math.hypot(dx, dz);
       if (distToFocal < 0.75) continue;
 
@@ -759,28 +800,41 @@ export function computeHeroFpvViewpoints(
         const wLen = Math.hypot(wx, wz) || 1;
         const align = (dx * wx + dz * wz) / (distToFocal * wLen);
         if (align > 0.2) {
-          windowBonus = align * 1.4;
+          windowBonus = align * 1.55;
         }
       }
 
-      // Bonus for island kitchens when camera frames both island and cabinets/appliances cleanly
+      // Bonus for island kitchens when camera frames island, cabinets, and dining alcove with generous pullback
       let kitchenCompositionBonus = 0;
       if (islandItems.length > 0 && cabinetItems.length > 0) {
         const isl = islandItems[0];
         const ix = isl.center_xyz[0] - cx;
         const iz = isl.center_xyz[2] - cz;
         const iLen = Math.hypot(ix, iz) || 1;
+        const islClear = minFurnitureClearanceXZ(cx, cz, islandItems);
         const islAlign = (dx * ix + dz * iz) / (distToFocal * iLen);
-        if (islAlign > 0.35 && iLen >= 0.95 && iLen <= 4.6) {
+        if (islAlign > 0.3 && iLen >= 1.25 && iLen <= 5.2) {
           const framedCabinet = cabinetItems.some((cab) => {
             const bx = cab.center_xyz[0] - cx;
             const bz = cab.center_xyz[2] - cz;
             const bLen = Math.hypot(bx, bz) || 1;
             const bAlign = (dx * bx + dz * bz) / (distToFocal * bLen);
-            return bAlign > 0.45 && bLen >= 1.2;
+            return bAlign > 0.4 && bLen >= 1.2;
           });
+          const pullbackBonus = Math.min(islClear, 2.2) * 0.75;
           if (framedCabinet) {
-            kitchenCompositionBonus = 1.65;
+            kitchenCompositionBonus = 1.65 + pullbackBonus;
+          } else {
+            kitchenCompositionBonus = pullbackBonus * 0.6;
+          }
+          if (diningItems.length > 0) {
+            const dnx = diningItems[0].center_xyz[0] - cx;
+            const dnz = diningItems[0].center_xyz[2] - cz;
+            const dnLen = Math.hypot(dnx, dnz) || 1;
+            const dnAlign = (dx * dnx + dz * dnz) / (distToFocal * dnLen);
+            if (dnAlign > 0.35) {
+              kitchenCompositionBonus += dnAlign * 0.9;
+            }
           }
         }
       }
@@ -790,7 +844,7 @@ export function computeHeroFpvViewpoints(
         id: `hero_vp_${i}`,
         label: `View ${scored.length + 1}`,
         position: [cx, eyeHeightM, cz],
-        lookTarget: [focal[0], focal[1], focal[2]],
+        lookTarget: [effFocal[0], effFocal[1], effFocal[2]],
         score,
       });
     }
@@ -798,8 +852,14 @@ export function computeHeroFpvViewpoints(
     return scored;
   };
 
-  // Strict tier first (>=0.65m wall, >=0.55m furniture, >=0.95m island), then graceful relaxations
-  let pool = evaluateCandidates(0.65, 0.55, 0.95);
+  // Strict tier first (>=0.65m wall, >=0.55m furniture, >=1.25m island), then graceful relaxations
+  let pool = evaluateCandidates(0.65, 0.55, 1.25);
+  if (pool.length === 0) {
+    pool = evaluateCandidates(0.55, 0.5, 1.25);
+  }
+  if (pool.length === 0) {
+    pool = evaluateCandidates(0.65, 0.55, 0.95);
+  }
   if (pool.length === 0) {
     pool = evaluateCandidates(0.55, 0.5, 0.95);
   }
@@ -817,7 +877,7 @@ export function computeHeroFpvViewpoints(
         id: 'hero_fallback',
         label: 'Room Center',
         position: [safe[0], eyeHeightM, safe[1]],
-        lookTarget: [focal[0], focal[1], focal[2]],
+        lookTarget: [effFocal[0], effFocal[1], effFocal[2]],
         score: 0,
       },
     ];
@@ -877,14 +937,14 @@ export interface WindowSkyPreset {
 export function getWindowSkyPreset(lighting: LightingAtmosphere): WindowSkyPreset {
   switch (lighting) {
     case 'golden_hour':
-      return { emissiveHex: 0xffbc7d, emissiveIntensity: 1.15, colorHex: 0xffcfa1 };
+      return { emissiveHex: 0xffb26b, emissiveIntensity: 0.65, colorHex: 0xffbc7d };
     case 'evening_warm':
-      return { emissiveHex: 0x22304c, emissiveIntensity: 0.35, colorHex: 0x1b2740 };
+      return { emissiveHex: 0x1e2c48, emissiveIntensity: 0.28, colorHex: 0x1a2640 };
     case 'studio_neutral':
-      return { emissiveHex: 0xedf0f4, emissiveIntensity: 0.75, colorHex: 0xf4f6f9 };
+      return { emissiveHex: 0xdbe2ea, emissiveIntensity: 0.35, colorHex: 0xe6ebf0 };
     case 'daylight':
     default:
-      return { emissiveHex: 0xd8ecff, emissiveIntensity: 0.95, colorHex: 0xdceeff };
+      return { emissiveHex: 0x9ac8f0, emissiveIntensity: 0.38, colorHex: 0x8cc0ee };
   }
 }
 
@@ -1174,4 +1234,109 @@ export function shouldShowFloorplanLabel(
   }
   return widthM * pxPerMeter >= minWidthPx && depthM * pxPerMeter >= minHeightPx;
 }
+
+/**
+ * Maps furniture labels/categories into crisp short names for 2D floorplan micro-labels
+ * so medium boxes display readable text without ugly truncation like "stora.".
+ */
+export function getFloorplanFurnitureLabel(item: {
+  label?: string;
+  category?: string;
+  object_id?: string;
+}): string {
+  const combined = `${item.label ?? ''} ${item.object_id ?? ''} ${item.category ?? ''}`.toLowerCase();
+  if (combined.includes('sofa') || combined.includes('sectional') || combined.includes('couch')) {
+    return 'Sofa';
+  }
+  if (combined.includes('armchair') || combined.includes('chair')) {
+    return 'Chair';
+  }
+  if (combined.includes('island')) {
+    return 'Island';
+  }
+  if (combined.includes('console') || combined.includes('tv stand') || combined.includes('credenza')) {
+    return 'Console';
+  }
+  if (combined.includes('wardrobe') || combined.includes('closet') || combined.includes('dresser')) {
+    return 'Wardrobe';
+  }
+  if (combined.includes('nightstand')) {
+    return 'Stand';
+  }
+  if (combined.includes('bed')) {
+    return 'Bed';
+  }
+  if (combined.includes('fridge') || combined.includes('refrigerator')) {
+    return 'Fridge';
+  }
+  if (combined.includes('stove') || combined.includes('range') || combined.includes('oven')) {
+    return 'Range';
+  }
+  if (combined.includes('cabinet') || combined.includes('counter')) {
+    return 'Cabinet';
+  }
+  if (combined.includes('table') || combined.includes('desk')) {
+    return 'Table';
+  }
+  if (combined.includes('shelf') || combined.includes('bookcase')) {
+    return 'Shelf';
+  }
+  if (combined.includes('plant')) {
+    return 'Plant';
+  }
+  if (combined.includes('rug')) {
+    return 'Rug';
+  }
+  const cat = (item.category ?? '').trim();
+  if (cat === 'seating') return 'Chair';
+  if (cat === 'storage') return 'Console';
+  if (cat === 'table') return 'Table';
+  if (cat === 'bed') return 'Bed';
+  if (cat === 'appliance') return 'Unit';
+  const raw = (item.label ?? '').trim();
+  if (raw.length > 0 && raw.length <= 8) return raw;
+  return raw ? raw.split(/\s+/)[0].slice(0, 8) : '';
+}
+
+/**
+ * Computes outward offset in meters for vertical (left/right) floorplan wall length labels,
+ * adding an extra pixel margin for airy separation from wall strokes.
+ */
+export function getFloorplanVerticalWallOffsetM(
+  pxPerMeter: number,
+  baseOffsetM = 0.64,
+  extraPx = 6,
+): number {
+  const extraM = Number.isFinite(pxPerMeter) && pxPerMeter > 0 ? extraPx / pxPerMeter : 0.12;
+  return baseOffsetM + extraM;
+}
+
+export interface CapturePhaseStatus {
+  id: 'corners' | 'walls' | 'openings' | 'floor';
+  label: string;
+  threshold: number;
+  complete: boolean;
+  active: boolean;
+}
+
+/**
+ * Evaluates the 4-phase guided capture progress strip (Corners, Walls, Openings, Floor)
+ * against the number of uploaded/captured photos.
+ */
+export function computeCapturePhases(photoCount: number): CapturePhaseStatus[] {
+  const count = Math.max(0, Math.floor(Number.isFinite(photoCount) ? photoCount : 0));
+  const defs: Array<{ id: CapturePhaseStatus['id']; label: string; threshold: number }> = [
+    { id: 'corners', label: 'Corners', threshold: 3 },
+    { id: 'walls', label: 'Walls', threshold: 6 },
+    { id: 'openings', label: 'Openings', threshold: 9 },
+    { id: 'floor', label: 'Floor', threshold: 12 },
+  ];
+  const firstIncompleteIdx = defs.findIndex((d) => count < d.threshold);
+  return defs.map((d, idx) => ({
+    ...d,
+    complete: count >= d.threshold,
+    active: firstIncompleteIdx === idx,
+  }));
+}
+
 

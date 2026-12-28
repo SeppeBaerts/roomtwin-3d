@@ -6,6 +6,7 @@ import type {
   SensorMode,
   UnitSystem,
 } from '../types/contracts';
+import { computeCapturePhases } from '../utils/geometry';
 import { formatArea } from '../utils/units';
 import { UploadIcon } from './Icons';
 
@@ -206,16 +207,29 @@ export function OnboardingScreen({
                 Upload Photos or LiDAR Bundle
               </button>
             </div>
-            <div className="capture-progress-pill" role="status" aria-live="polite">
-              <span className="capture-progress-text mono-value">
-                {uploadFrames.length} / 12 recommended shots
-              </span>
-              <span className="capture-progress-track" aria-hidden="true">
-                <span
-                  className="capture-progress-fill"
-                  style={{ width: `${Math.min(100, Math.round((uploadFrames.length / 12) * 100))}%` }}
-                />
-              </span>
+            <div className="capture-guide-stack" role="status" aria-live="polite">
+              <div className="capture-progress-pill">
+                <span className="capture-progress-text mono-value">
+                  {uploadFrames.length} / 12 recommended shots
+                </span>
+                <span className="capture-progress-track" aria-hidden="true">
+                  <span
+                    className="capture-progress-fill"
+                    style={{ width: `${Math.min(100, Math.round((uploadFrames.length / 12) * 100))}%` }}
+                  />
+                </span>
+              </div>
+              <ol className="capture-phase-strip" aria-label="Recommended capture phases">
+                {computeCapturePhases(uploadFrames.length).map((phase) => (
+                  <li
+                    key={phase.id}
+                    className={`capture-phase-pill ${phase.complete ? 'is-complete' : phase.active ? 'is-active' : ''}`}
+                    aria-current={phase.active ? 'step' : undefined}
+                  >
+                    {phase.label}
+                  </li>
+                ))}
+              </ol>
             </div>
             <div className="calm-dropzone-extras">
               <button

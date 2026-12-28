@@ -19,6 +19,7 @@ import {
   formatVolume,
   formatWallDisplayName,
 } from '../utils/units';
+import { ArHandoffDialog } from './ArHandoffDialog';
 import { CloseIcon, TrashIcon } from './Icons';
 
 interface RightInspectorDrawerProps {
@@ -27,6 +28,7 @@ interface RightInspectorDrawerProps {
   measurements: RoomMeasurements | null;
   artifacts: ReconstructionArtifacts | null | undefined;
   revision?: number | null;
+  sessionId?: string | null;
   sessionTitle?: string;
   qualityMetrics: QualityMetrics | null | undefined;
   unitSystem: UnitSystem;
@@ -92,6 +94,7 @@ export function RightInspectorDrawer({
   measurements,
   artifacts,
   revision,
+  sessionId,
   sessionTitle,
   qualityMetrics,
   unitSystem,
@@ -120,6 +123,7 @@ export function RightInspectorDrawer({
   onOpenScaleCalibration,
 }: RightInspectorDrawerProps) {
   const [tab, setTab] = useState<'geometry' | 'measure' | 'visuals'>('geometry');
+  const [arDialogOpen, setArDialogOpen] = useState(false);
 
   if (!open) return null;
 
@@ -132,6 +136,16 @@ export function RightInspectorDrawer({
     ? buildAndroidSceneViewerUrl(glbHref, sessionTitle ?? 'RoomTwin 3D')
     : null;
   const arPlatform = detectPreferredArPlatform();
+  const roomUrl = (() => {
+    if (typeof window === 'undefined') return 'https://roomtwin.local/';
+    try {
+      const url = new URL(window.location.href);
+      if (sessionId) url.searchParams.set('session', sessionId);
+      return url.toString();
+    } catch {
+      return window.location.href;
+    }
+  })();
 
   return (
     <aside className="studio-drawer studio-drawer-right" aria-label="Room metrics and lighting">
@@ -202,43 +216,55 @@ export function RightInspectorDrawer({
           </div>
 
           {usdzHref || sceneViewerHref ? (
-            <div className="ar-links-stack">
-              {arPlatform === 'android' && sceneViewerHref ? (
-                <>
-                  <a
-                    href={sceneViewerHref}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="btn-primary btn-sm ar-link-btn full-width"
-                  >
-                    View in AR (Android)
-                  </a>
-                  {usdzHref ? (
-                    <a rel="ar" href={usdzHref} className="ar-secondary-text-link">
-                      View in AR (iOS)
-                    </a>
-                  ) : null}
-                </>
-              ) : (
-                <>
-                  {usdzHref ? (
-                    <a rel="ar" href={usdzHref} className="btn-primary btn-sm ar-link-btn full-width">
-                      View in AR (iOS)
-                    </a>
-                  ) : null}
-                  {sceneViewerHref ? (
+            <>
+              <div className="ar-links-stack desktop-only-block">
+                <button
+                  type="button"
+                  className="btn-primary btn-sm full-width"
+                  onClick={() => setArDialogOpen(true)}
+                >
+                  Send to Phone AR
+                </button>
+              </div>
+
+              <div className="ar-links-stack mobile-only-block">
+                {arPlatform === 'android' && sceneViewerHref ? (
+                  <>
                     <a
                       href={sceneViewerHref}
                       target="_blank"
                       rel="noopener noreferrer"
-                      className="ar-secondary-text-link"
+                      className="btn-primary btn-sm ar-link-btn full-width"
                     >
                       View in AR (Android)
                     </a>
-                  ) : null}
-                </>
-              )}
-            </div>
+                    {usdzHref ? (
+                      <a rel="ar" href={usdzHref} className="ar-secondary-text-link">
+                        View in AR (iOS)
+                      </a>
+                    ) : null}
+                  </>
+                ) : (
+                  <>
+                    {usdzHref ? (
+                      <a rel="ar" href={usdzHref} className="btn-primary btn-sm ar-link-btn full-width">
+                        View in AR (iOS)
+                      </a>
+                    ) : null}
+                    {sceneViewerHref ? (
+                      <a
+                        href={sceneViewerHref}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="ar-secondary-text-link"
+                      >
+                        View in AR (Android)
+                      </a>
+                    ) : null}
+                  </>
+                )}
+              </div>
+            </>
           ) : null}
 
           {measurements ? (
@@ -633,6 +659,16 @@ export function RightInspectorDrawer({
           </>
         ) : null}
       </div>
+
+      <ArHandoffDialog
+        open={arDialogOpen}
+        onClose={() => setArDialogOpen(false)}
+        roomTitle={sessionTitle ?? measurements?.room_id ?? 'RoomTwin 3D'}
+        roomUrl={roomUrl}
+        usdzHref={usdzHref}
+        glbHref={glbHref}
+        sceneViewerHref={sceneViewerHref}
+      />
     </aside>
   );
 }

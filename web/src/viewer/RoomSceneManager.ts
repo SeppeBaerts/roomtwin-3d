@@ -24,6 +24,7 @@ import {
   computeHeroFpvViewpoints,
   computeMatchedVerticalFovDeg,
   extractSnapCandidates,
+  getDefaultPhotoFitMode,
   getWindowSkyPreset,
   isPointInPolygonXZ,
   isWallCutawayFacing,
@@ -41,6 +42,7 @@ const FPV_FOV_DEG = 60;
 const FPV_MOVE_SPEED = 2.6;
 const FPV_WALL_MARGIN_M = 0.28;
 const DEFAULT_EXPOSURE = 1.08;
+const TOUCH_MEASURE_OFFSET_Y = 44;
 
 const DEPTH_VERTEX_SHADER = /* glsl */ `
   varying float vViewDepth;
@@ -85,6 +87,7 @@ export interface RoomSceneCallbacks {
   onEntitySelect?: (nodeName: string | null) => void;
   onMeasurePick?: (pointA: Vec3, pointB: Vec3) => void;
   onPendingPointChange?: (pointA: Vec3 | null) => void;
+  onTouchReticleChange?: (reticle: { x: number; y: number; snapped: boolean } | null) => void;
   onProjectedLabelsChange?: (labels: ProjectedLabel[]) => void;
   onTourStateChange?: (active: boolean) => void;
   onLoadStateChange?: (state: {
@@ -167,7 +170,11 @@ export class RoomSceneManager {
   private ceilingHidden = false;
   private showWallLabels = true;
   private unitSystem: UnitSystem = 'metric';
-  private photoFitMode: 'cover' | 'contain' = 'cover';
+  private photoFitMode: 'cover' | 'contain' =
+    typeof window !== 'undefined'
+      ? getDefaultPhotoFitMode(window.innerWidth, window.innerHeight)
+      : 'cover';
+  private activeTouchMeasurePointerId: number | null = null;
 
   private sessionId: string | null = null;
   private plyUrl: string | null = null;
@@ -1339,8 +1346,10 @@ export class RoomSceneManager {
     if (!active) {
       this.pendingPointA = null;
       this.hoverPoint = null;
+      this.activeTouchMeasurePointerId = null;
       this.reticleGroup.visible = false;
       this.callbacks.onPendingPointChange?.(null);
+      this.callbacks.onTouchReticleChange?.(null);
       this.rebuildMeasurementMeshes();
     }
     this.updateSnapDotsVisibility();
@@ -1424,7 +1433,8 @@ export class RoomSceneManager {
     this.stopGuidedTour();
     this.cameraMode = mode;
     this.updateControlsMode();
-    this.frameCameraForMode(mode, true);
+    // Snap instantly when entering Photo Match so Split Wipe aligns pixel-for-pixel on frame 1
+    this.frameCameraForMode(mode, mode !== 'photo');
     this.updateCeilingVisibility();
   }
 
@@ -1601,11 +1611,13 @@ export class RoomSceneManager {
     if (!frameId) return;
     const frame = this.photoFrames.find((f) => f.frame_id === frameId);
     if (frame) {
-      if (this.cameraMode !== 'photo') {
+      const enteringPhoto = this.cameraMode !== 'photo';
+      if (enteringPhoto) {
         this.cameraMode = 'photo';
         this.updateControlsMode();
       }
-      this.applyPhotoFrameCamera(frame, true);
+      // Snap immediately when entering Photo Match (cancelling any cameraAnim); slerp only when changing shots while already in Photo Match
+      this.applyPhotoFrameCamera(frame, !enteringPhoto);
       this.updateCeilingVisibility();
     }
   }
@@ -1637,9 +1649,11 @@ export class RoomSceneManager {
     } else {
       this.cameraAnim = null;
       this.perspectiveCamera.position.copy(parsed.position);
+      this.perspectiveCamera.aspect = vpAspect;
       this.perspectiveCamera.fov = fovDeg;
       this.perspectiveCamera.updateProjectionMatrix();
       this.perspectiveCamera.quaternion.copy(parsed.quaternion);
+      this.perspectiveCamera.updateMatrixWorld(true);
     }
   }
 
@@ -2079,15 +2093,48 @@ export class RoomSceneManager {
     this.callbacks.onProjectedLabelsChange(labels);
   }
 
+  private getEffectiveMeasureCoords(e: PointerEvent): { x: number; y: number } {
+    if (this.measureActive && e.pointerType === 'touch') {
+      return { x: e.clientX, y: Math.max(0, e.clientY - TOUCH_MEASURE_OFFSET_Y) };
+    }
+    return { x: e.clientX, y: e.clientY };
+  }
+
+  private emitTouchReticle(e: PointerEvent, effX: number, effY: number): void {
+    if (!this.callbacks.onTouchReticleChange) return;
+    if (!this.measureActive || e.pointerType !== 'touch' || !this.isPointerDown) {
+      this.callbacks.onTouchReticleChange(null);
+      return;
+    }
+    const rect = this.container.getBoundingClientRect();
+    this.callbacks.onTouchReticleChange({
+      x: effX - rect.left,
+      y: effY - rect.top,
+      snapped: this.hoverSnapped,
+    });
+  }
+
   private onPointerDown = (e: PointerEvent): void => {
     this.isPointerDown = true;
     this.pointerLastPos = { x: e.clientX, y: e.clientY };
     this.pointerMovedDist = 0;
+    if (this.measureActive && e.pointerType === 'touch') {
+      this.activeTouchMeasurePointerId = e.pointerId;
+      const eff = this.getEffectiveMeasureCoords(e);
+      this.updateHoverMeasure(eff.x, eff.y);
+      this.emitTouchReticle(e, eff.x, eff.y);
+    }
   };
 
   private onPointerMove = (e: PointerEvent): void => {
-    if (e.target === this.renderer?.domElement) {
-      this.updateHoverMeasure(e.clientX, e.clientY);
+    const isTouchMeasureDrag =
+      this.measureActive && e.pointerType === 'touch' && this.activeTouchMeasurePointerId === e.pointerId;
+    if (e.target === this.renderer?.domElement || isTouchMeasureDrag) {
+      const eff = this.getEffectiveMeasureCoords(e);
+      this.updateHoverMeasure(eff.x, eff.y);
+      if (isTouchMeasureDrag) {
+        this.emitTouchReticle(e, eff.x, eff.y);
+      }
     } else if (this.measureActive) {
       this.reticleGroup.visible = false;
       this.hoverPoint = null;
@@ -2098,6 +2145,9 @@ export class RoomSceneManager {
     const dy = e.clientY - this.pointerLastPos.y;
     this.pointerLastPos = { x: e.clientX, y: e.clientY };
     this.pointerMovedDist += Math.hypot(dx, dy);
+
+    // During touch measure dragging, let the finger aim the offset reticle instead of spinning FPV camera
+    if (isTouchMeasureDrag) return;
 
     if (this.cameraMode === 'fpv') {
       if (this.tourActive && this.pointerMovedDist > 5) {
@@ -2110,10 +2160,26 @@ export class RoomSceneManager {
   };
 
   private onPointerUp = (e: PointerEvent): void => {
+    const isTouchMeasure =
+      this.measureActive && e.pointerType === 'touch' && this.activeTouchMeasurePointerId === e.pointerId;
+    if (isTouchMeasure) {
+      const eff = this.getEffectiveMeasureCoords(e);
+      this.handleCanvasClick(eff.x, eff.y);
+      this.activeTouchMeasurePointerId = null;
+      this.callbacks.onTouchReticleChange?.(null);
+      this.isPointerDown = false;
+      return;
+    }
     if (this.isPointerDown && this.pointerMovedDist < 6) {
       this.handleCanvasClick(e.clientX, e.clientY);
     }
     this.isPointerDown = false;
+  };
+
+  private onPointerCancel = (): void => {
+    this.isPointerDown = false;
+    this.activeTouchMeasurePointerId = null;
+    this.callbacks.onTouchReticleChange?.(null);
   };
 
   private onKeyDown = (e: KeyboardEvent): void => {
@@ -2156,6 +2222,7 @@ export class RoomSceneManager {
       dom.addEventListener('pointerdown', this.onPointerDown);
       window.addEventListener('pointermove', this.onPointerMove);
       window.addEventListener('pointerup', this.onPointerUp);
+      window.addEventListener('pointercancel', this.onPointerCancel);
     }
     window.addEventListener('keydown', this.onKeyDown);
     window.addEventListener('keyup', this.onKeyUp);
@@ -2427,6 +2494,7 @@ export class RoomSceneManager {
     }
     window.removeEventListener('pointermove', this.onPointerMove);
     window.removeEventListener('pointerup', this.onPointerUp);
+    window.removeEventListener('pointercancel', this.onPointerCancel);
     window.removeEventListener('keydown', this.onKeyDown);
     window.removeEventListener('keyup', this.onKeyUp);
 

@@ -1,11 +1,18 @@
 import type { ProjectedLabel } from '../types/contracts';
 
-interface ViewportOverlaysProps {
-  labels: ProjectedLabel[];
+export interface TouchReticleState {
+  x: number;
+  y: number;
+  snapped: boolean;
 }
 
-export function ViewportOverlays({ labels }: ViewportOverlaysProps) {
-  if (labels.length === 0) return null;
+interface ViewportOverlaysProps {
+  labels: ProjectedLabel[];
+  touchReticle?: TouchReticleState | null;
+}
+
+export function ViewportOverlays({ labels, touchReticle }: ViewportOverlaysProps) {
+  if (labels.length === 0 && !touchReticle) return null;
 
   return (
     <div className="viewport-labels-layer" aria-hidden="true">
@@ -21,6 +28,36 @@ export function ViewportOverlays({ labels }: ViewportOverlaysProps) {
           {label.subtext ? <span className="pill-sub mono-muted">{label.subtext}</span> : null}
         </div>
       ))}
+
+      {touchReticle ? (
+        <div
+          className={`touch-measure-reticle ${touchReticle.snapped ? 'is-snapped' : ''}`}
+          style={{
+            transform: `translate(${Math.round(touchReticle.x)}px, ${Math.round(touchReticle.y)}px) translate(-50%, -50%)`,
+          }}
+        >
+          <svg
+            width="36"
+            height="36"
+            viewBox="0 0 36 36"
+            fill="none"
+            aria-hidden="true"
+          >
+            <circle
+              cx="18"
+              cy="18"
+              r="11"
+              stroke="currentColor"
+              strokeWidth="1.6"
+            />
+            <line x1="18" y1="2" x2="18" y2="10" stroke="currentColor" strokeWidth="1.6" />
+            <line x1="18" y1="26" x2="18" y2="34" stroke="currentColor" strokeWidth="1.6" />
+            <line x1="2" y1="18" x2="10" y2="18" stroke="currentColor" strokeWidth="1.6" />
+            <line x1="26" y1="18" x2="34" y2="18" stroke="currentColor" strokeWidth="1.6" />
+            <circle cx="18" cy="18" r="2.2" fill="currentColor" />
+          </svg>
+        </div>
+      ) : null}
     </div>
   );
 }

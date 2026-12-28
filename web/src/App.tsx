@@ -16,7 +16,7 @@ import { PhotoOverlayBar, type PhotoFitMode } from './components/PhotoOverlayBar
 import { RightInspectorDrawer } from './components/RightInspectorDrawer';
 import { ScaleCalibrationDialog } from './components/ScaleCalibrationDialog';
 import { TopStudioBar } from './components/TopStudioBar';
-import { ViewportOverlays } from './components/ViewportOverlays';
+import { ViewportOverlays, type TouchReticleState } from './components/ViewportOverlays';
 import type {
   CalibrateScaleRequest,
   CameraMode,
@@ -38,6 +38,7 @@ import {
   computeLocalMeasurement,
   computeNearestClearance,
   extractSnapCandidates,
+  getDefaultPhotoFitMode,
   polygonBoundsXZ,
 } from './utils/geometry';
 import { formatLength, formatStageLabel } from './utils/units';
@@ -88,12 +89,17 @@ export function App() {
 
   const [activePhotoFrameId, setActivePhotoFrameId] = useState<string | null>(null);
   const [photoOverlayStyle, setPhotoOverlayStyle] = useState<PhotoOverlayStyle>('crossfade');
-  const [photoFitMode, setPhotoFitMode] = useState<PhotoFitMode>('cover');
+  const [photoFitMode, setPhotoFitMode] = useState<PhotoFitMode>(() =>
+    typeof window !== 'undefined'
+      ? getDefaultPhotoFitMode(window.innerWidth, window.innerHeight)
+      : 'cover',
+  );
   const [photoOpacity, setPhotoOpacity] = useState(0.45);
   const [photoWipePct, setPhotoWipePct] = useState(50);
   const [draggingWipe, setDraggingWipe] = useState(false);
 
   const [projectedLabels, setProjectedLabels] = useState<ProjectedLabel[]>([]);
+  const [touchReticle, setTouchReticle] = useState<TouchReticleState | null>(null);
   const [viewerError, setViewerError] = useState<string | null>(null);
   const [appError, setAppError] = useState<string | null>(null);
   const [calibrateOpen, setCalibrateOpen] = useState(false);
@@ -221,6 +227,7 @@ export function App() {
         void measurePickRef.current(a, b);
       },
       onPendingPointChange: (pt) => setPendingPointA(pt),
+      onTouchReticleChange: (reticle) => setTouchReticle(reticle),
       onProjectedLabelsChange: (labels) => setProjectedLabels(labels),
       onTourStateChange: (active) => setTourActive(active),
       onLoadStateChange: (state) => {
@@ -734,7 +741,14 @@ export function App() {
                 </div>
               ) : null}
 
-              <ViewportOverlays labels={cameraMode === 'topdown' ? [] : projectedLabels} />
+              <ViewportOverlays
+                labels={cameraMode === 'topdown' ? [] : projectedLabels}
+                touchReticle={
+                  measureActive && cameraMode !== 'topdown' && cameraMode !== 'photo'
+                    ? touchReticle
+                    : null
+                }
+              />
 
               {cameraMode === 'topdown' && activeMeasurementsWithLocal ? (
                 <FloorplanPanel
@@ -854,13 +868,22 @@ export function App() {
                     </button>
                   ) : null}
                   {annotations.length > 0 ? (
-                    <button
-                      type="button"
-                      className="measure-chip-action"
-                      onClick={handleUndoAnnotation}
-                    >
-                      Undo
-                    </button>
+                    <>
+                      <button
+                        type="button"
+                        className="measure-chip-action"
+                        onClick={handleUndoAnnotation}
+                      >
+                        Undo
+                      </button>
+                      <button
+                        type="button"
+                        className="measure-chip-action"
+                        onClick={handleClearAnnotations}
+                      >
+                        Clear
+                      </button>
+                    </>
                   ) : null}
                   {measurements?.scale_calibrated === false ? (
                     <button
@@ -954,9 +977,9 @@ export function App() {
                       type="button"
                       className="viewport-quick-pill mobile-inline-chrome"
                       onClick={handleCycleRenderMode}
-                      aria-label={`Render mode: ${currentQuickRender.shortLabel}. Tap to switch to ${nextQuickRender.shortLabel}`}
+                      aria-label={`View: ${currentQuickRender.shortLabel}. Tap to switch to ${nextQuickRender.shortLabel}`}
                     >
-                      {currentQuickRender.shortLabel}
+                      View: {currentQuickRender.shortLabel}
                     </button>
                   </div>
                 </>
@@ -991,6 +1014,7 @@ export function App() {
             measurements={activeMeasurementsWithLocal}
             artifacts={activeSession?.artifacts}
             revision={activeSession?.revision}
+            sessionId={activeSession?.session_id ?? null}
             sessionTitle={activeSession?.name}
             qualityMetrics={activeSession?.quality_metrics}
             unitSystem={unitSystem}
