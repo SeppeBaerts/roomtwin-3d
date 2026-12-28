@@ -229,6 +229,37 @@ void main() {
       expect(recal.scaleCalibrated, true);
       client.close();
     });
+
+    test('encodes path segments and sanitizes traversal sequences in temp filenames', () async {
+      final requestedPaths = <String>[];
+      final client = ReconstructionApiClient(
+        httpClient: MockClient((req) async {
+          requestedPaths.add(req.url.path);
+          if (req.url.path.endsWith('/room.usdz')) {
+            return http.Response.bytes([1, 2, 3, 4], 200);
+          }
+          return http.Response(
+            jsonEncode(_minimalSession('ses_safe', 'completed', 'completed', 100.0)),
+            200,
+          );
+        }),
+      );
+
+      await client.getSession('../admin/secret');
+      await client.createSessionFromDataset(datasetId: '../bad id');
+      expect(requestedPaths[0], '/api/sessions/..%2Fadmin%2Fsecret');
+      expect(requestedPaths[1], '/api/sessions/from-dataset/..%2Fbad%20id');
+
+      final tempPath = await client.downloadArtifactToTemp(
+        relativeOrAbsoluteUrl: '/api/sessions/ses_1/artifacts/room.usdz',
+        filename: '../../evil..room.usdz',
+      );
+      expect(tempPath.contains('..'), false);
+      final downloaded = File(tempPath);
+      expect(await downloaded.exists(), true);
+      await downloaded.delete();
+      client.close();
+    });
   });
 }
 

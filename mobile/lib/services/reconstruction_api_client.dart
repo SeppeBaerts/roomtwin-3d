@@ -118,8 +118,9 @@ class ReconstructionApiClient {
       'scale_reference_m': scaleReferenceM,
       if (name != null) 'name': name,
     };
+    final encodedDatasetId = Uri.encodeComponent(datasetId);
     final response = await _client.post(
-      _uri('/api/sessions/from-dataset/$datasetId'),
+      _uri('/api/sessions/from-dataset/$encodedDatasetId'),
       headers: const {'Content-Type': 'application/json'},
       body: jsonEncode(body),
     );
@@ -204,7 +205,8 @@ class ReconstructionApiClient {
 
   /// GET /api/sessions/{session_id}
   Future<ReconstructionResult> getSession(String sessionId) async {
-    final response = await _client.get(_uri('/api/sessions/$sessionId'));
+    final encodedId = Uri.encodeComponent(sessionId);
+    final response = await _client.get(_uri('/api/sessions/$encodedId'));
     final json = _decodeResponse(response);
     return ReconstructionResult.fromJson(json);
   }
@@ -219,6 +221,7 @@ class ReconstructionApiClient {
     String? label,
     bool persist = true,
   }) async {
+    final encodedId = Uri.encodeComponent(sessionId);
     final body = <String, dynamic>{
       'point_a': pointA,
       'point_b': pointB,
@@ -228,7 +231,7 @@ class ReconstructionApiClient {
       'persist': persist,
     };
     final response = await _client.post(
-      _uri('/api/sessions/$sessionId/measure'),
+      _uri('/api/sessions/$encodedId/measure'),
       headers: const {'Content-Type': 'application/json'},
       body: jsonEncode(body),
     );
@@ -244,6 +247,7 @@ class ReconstructionApiClient {
     List<double>? pointA,
     List<double>? pointB,
   }) async {
+    final encodedId = Uri.encodeComponent(sessionId);
     final body = <String, dynamic>{
       'known_distance_m': knownDistanceM,
       if (wallId != null) 'wall_id': wallId,
@@ -251,7 +255,7 @@ class ReconstructionApiClient {
       if (pointB != null) 'point_b': pointB,
     };
     final response = await _client.post(
-      _uri('/api/sessions/$sessionId/calibrate-scale'),
+      _uri('/api/sessions/$encodedId/calibrate-scale'),
       headers: const {'Content-Type': 'application/json'},
       body: jsonEncode(body),
     );
@@ -318,7 +322,9 @@ class ReconstructionApiClient {
         message: 'Failed to download $filename (HTTP ${response.statusCode}).',
       );
     }
-    final safeName = filename.replaceAll(RegExp(r'[^a-zA-Z0-9._-]'), '_');
+    final safeName = filename
+        .replaceAll(RegExp(r'[^a-zA-Z0-9._-]'), '_')
+        .replaceAll(RegExp(r'\.{2,}'), '_');
     final tempFile = File('${Directory.systemTemp.path}/roomtwin_$safeName');
     await tempFile.writeAsBytes(response.bodyBytes, flush: true);
     return tempFile.path;

@@ -26,11 +26,13 @@ public final class LidarScannerPlugin: NSObject,
     private static let yawSectorCount = 12
     private static let blurSharpnessThreshold: Double = 65.0
     private static let maxTelemetryIntervalSec: TimeInterval = 0.08 // ~12.5 Hz
+    private static let frameIdRegex = try! NSRegularExpression(pattern: "^[a-zA-Z0-9_-]{1,64}$")
 
     private let processingQueue = DispatchQueue(
         label: "com.roomtwin.app.lidar.processing",
         qos: .userInitiated
     )
+    private let stateLock = NSLock()
     private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
 
     private var eventSink: FlutterEventSink?
@@ -196,11 +198,13 @@ public final class LidarScannerPlugin: NSObject,
         }
 
         outputDirectoryUrl = directoryUrl
+        stateLock.lock()
         capturedFrameCount = 0
         lastKeyframePose = nil
         visitedYawSectors.removeAll()
         lastFrameTimestamp = 0
         latestBlurScore = 0
+        stateLock.unlock()
 
         let supportsLidar = hasLidarSupport()
         if ARWorldTrackingConfiguration.isSupported {
@@ -303,9 +307,12 @@ public final class LidarScannerPlugin: NSObject,
         }
         isArSessionActive = false
         isRgbFallbackActive = false
+        stateLock.lock()
+        let count = capturedFrameCount
+        stateLock.unlock()
         result([
             "stopped": true,
-            "capturedFrameCount": capturedFrameCount,
+            "capturedFrameCount": count,
         ])
     }
 
@@ -322,8 +329,12 @@ public final class LidarScannerPlugin: NSObject,
         latestRgbSampleBuffer = nil
         isArSessionActive = false
         isRgbFallbackActive = false
+        stateLock.lock()
         visitedYawSectors.removeAll()
         lastKeyframePose = nil
+        pendingPhotoResult = nil
+        pendingPhotoFrameId = nil
+        stateLock.unlock()
         result(["disposed": true])
     }
 
@@ -331,26 +342,34 @@ public final class LidarScannerPlugin: NSObject,
 
     public func session(_ session: ARSession, didUpdate frame: ARFrame) {
         guard isArSessionActive else { return }
-        if frame.timestamp - lastFrameTimestamp < Self.maxTelemetryIntervalSec {
+        stateLock.lock()
+        let elapsed = frame.timestamp - lastFrameTimestamp
+        if elapsed < Self.maxTelemetryIntervalSec {
+            stateLock.unlock()
             return
         }
         lastFrameTimestamp = frame.timestamp
+        stateLock.unlock()
 
         let pose = frame.camera.transform
         let poseRowMajor = Self.simdToRowMajor(pose)
         let trackingState = Self.mapTrackingState(frame.camera.trackingState)
         let blurScore = Self.computeLaplacianVariance(pixelBuffer: frame.capturedImage)
-        latestBlurScore = blurScore
 
         let sector = Self.yawSector(for: pose, sectorCount: Self.yawSectorCount)
+        stateLock.lock()
+        latestBlurScore = blurScore
         let hadNewSector = visitedYawSectors.insert(sector).inserted
         let coverageRatio = Double(visitedYawSectors.count) / Double(Self.yawSectorCount)
+        let prevPose = lastKeyframePose
+        stateLock.unlock()
 
         let depthBuffer = frame.smoothedSceneDepth?.depthMap ?? frame.sceneDepth?.depthMap
         let nearestDistanceM = Self.estimateNearestDepthMeters(depthBuffer: depthBuffer)
         let floorY = Self.estimateFloorY(frame: frame)
         let shouldCapture = evaluateKeyframeGate(
             pose: pose,
+            prevPose: prevPose,
             blurScore: blurScore,
             trackingState: trackingState
         )
@@ -395,9 +414,25 @@ public final class LidarScannerPlugin: NSObject,
 
     // MARK: - Keyframe Capture
 
+    private static func isValidFrameId(_ frameId: String) -> Bool {
+        let range = NSRange(location: 0, length: frameId.utf16.count)
+        return frameIdRegex.firstMatch(in: frameId, options: [], range: range) != nil
+    }
+
     private func handleCaptureKeyframe(arguments: [String: Any]?, result: @escaping FlutterResult) {
-        let frameId = (arguments?["frameId"] as? String)
-            ?? String(format: "frame_%03d", capturedFrameCount)
+        stateLock.lock()
+        let defaultId = String(format: "frame_%03d", capturedFrameCount)
+        stateLock.unlock()
+        let frameId = (arguments?["frameId"] as? String) ?? defaultId
+
+        guard Self.isValidFrameId(frameId) else {
+            result(FlutterError(
+                code: "INVALID_ARGUMENT",
+                message: "frameId must match ^[a-zA-Z0-9_-]{1,64}$",
+                details: nil
+            ))
+            return
+        }
 
         guard let outputDir = outputDirectoryUrl else {
             result(FlutterError(
@@ -422,8 +457,19 @@ public final class LidarScannerPlugin: NSObject,
         }
 
         if isRgbFallbackActive, let photoOutput {
+            stateLock.lock()
+            if pendingPhotoResult != nil {
+                stateLock.unlock()
+                result(FlutterError(
+                    code: "CAPTURE_IN_PROGRESS",
+                    message: "An RGB keyframe capture is already in progress.",
+                    details: nil
+                ))
+                return
+            }
             pendingPhotoResult = result
             pendingPhotoFrameId = frameId
+            stateLock.unlock()
             let settings = AVCapturePhotoSettings()
             photoOutput.capturePhoto(with: settings, delegate: self)
             return
@@ -484,9 +530,12 @@ public final class LidarScannerPlugin: NSObject,
         let trackingState = Self.mapTrackingState(frame.camera.trackingState)
         let timestampMs = Int64(Date().timeIntervalSince1970 * 1000)
 
+        stateLock.lock()
         capturedFrameCount += 1
         lastKeyframePose = pose
         visitedYawSectors.insert(Self.yawSector(for: pose, sectorCount: Self.yawSectorCount))
+        let coverageRatio = Double(visitedYawSectors.count) / Double(Self.yawSectorCount)
+        stateLock.unlock()
 
         var payload: [String: Any] = [
             "frameId": frameId,
@@ -519,7 +568,7 @@ public final class LidarScannerPlugin: NSObject,
             "timestampMs": timestampMs,
             "trackingState": trackingState,
             "poseC2w4x4": poseRowMajor,
-            "coverageRatio": Double(visitedYawSectors.count) / Double(Self.yawSectorCount),
+            "coverageRatio": coverageRatio,
             "blurScore": blurScore,
             "shouldCaptureKeyframe": false,
             "guidanceMessage": "Keyframe \(frameId) captured. Continue panning smoothly.",
@@ -539,20 +588,28 @@ public final class LidarScannerPlugin: NSObject,
     ) {
         latestRgbSampleBuffer = sampleBuffer
         let now = Date().timeIntervalSince1970
+        stateLock.lock()
         if now - lastFrameTimestamp < Self.maxTelemetryIntervalSec {
+            stateLock.unlock()
             return
         }
         lastFrameTimestamp = now
+        stateLock.unlock()
+
         if let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) {
-            latestBlurScore = Self.computeLaplacianVariance(pixelBuffer: pixelBuffer)
+            let blur = Self.computeLaplacianVariance(pixelBuffer: pixelBuffer)
+            stateLock.lock()
+            latestBlurScore = blur
+            let coverageRatio = Double(visitedYawSectors.count) / Double(Self.yawSectorCount)
+            stateLock.unlock()
             emitEvent([
                 "type": "pose_update",
                 "timestampMs": Int64(now * 1000),
                 "trackingState": "limited",
                 "poseC2w4x4": Self.identityMatrix4x4(),
-                "coverageRatio": Double(visitedYawSectors.count) / Double(Self.yawSectorCount),
-                "blurScore": latestBlurScore,
-                "shouldCaptureKeyframe": latestBlurScore >= Self.blurSharpnessThreshold,
+                "coverageRatio": coverageRatio,
+                "blurScore": blur,
+                "shouldCaptureKeyframe": blur >= Self.blurSharpnessThreshold,
                 "guidanceMessage": "RGB fallback mode active. Capture overlapping views around the room.",
             ])
         }
@@ -563,23 +620,34 @@ public final class LidarScannerPlugin: NSObject,
         didFinishProcessingPhoto photo: AVCapturePhoto,
         error: Error?
     ) {
-        guard let result = pendingPhotoResult, let frameId = pendingPhotoFrameId else { return }
+        stateLock.lock()
+        let result = pendingPhotoResult
+        let frameId = pendingPhotoFrameId
         pendingPhotoResult = nil
         pendingPhotoFrameId = nil
+        stateLock.unlock()
+
+        guard let result, let frameId else { return }
 
         if let error {
-            result(FlutterError(code: "PHOTO_CAPTURE_ERROR", message: error.localizedDescription, details: nil))
+            DispatchQueue.main.async {
+                result(FlutterError(code: "PHOTO_CAPTURE_ERROR", message: error.localizedDescription, details: nil))
+            }
             return
         }
         guard let data = photo.fileDataRepresentation(), let outputDir = outputDirectoryUrl else {
-            result(FlutterError(code: "PHOTO_DATA_EMPTY", message: "Empty JPEG photo buffer.", details: nil))
+            DispatchQueue.main.async {
+                result(FlutterError(code: "PHOTO_DATA_EMPTY", message: "Empty JPEG photo buffer.", details: nil))
+            }
             return
         }
         let rgbUrl = outputDir.appendingPathComponent("\(frameId).jpg")
         do {
             try data.write(to: rgbUrl, options: .atomic)
         } catch {
-            result(FlutterError(code: "PHOTO_WRITE_ERROR", message: error.localizedDescription, details: nil))
+            DispatchQueue.main.async {
+                result(FlutterError(code: "PHOTO_WRITE_ERROR", message: error.localizedDescription, details: nil))
+            }
             return
         }
 
@@ -588,14 +656,18 @@ public final class LidarScannerPlugin: NSObject,
         let h = Int(dims.height)
         let focalPx = Double(max(w, h)) * 0.85
         let timestampMs = Int64(Date().timeIntervalSince1970 * 1000)
-        capturedFrameCount += 1
 
-        result([
+        stateLock.lock()
+        capturedFrameCount += 1
+        let blur = latestBlurScore
+        stateLock.unlock()
+
+        let payload: [String: Any] = [
             "frameId": frameId,
             "rgbPath": rgbUrl.path,
             "timestampMs": timestampMs,
             "trackingState": "limited",
-            "blurScore": latestBlurScore,
+            "blurScore": blur,
             "intrinsics": [
                 "width": w,
                 "height": h,
@@ -605,7 +677,10 @@ public final class LidarScannerPlugin: NSObject,
                 "cy": Double(h) * 0.5,
             ],
             "poseC2w4x4": Self.identityMatrix4x4(),
-        ])
+        ]
+        DispatchQueue.main.async {
+            result(payload)
+        }
     }
 
     // MARK: - Mesh Anchors, AR Quick Look & External URL
@@ -844,12 +919,13 @@ public final class LidarScannerPlugin: NSObject,
 
     private func evaluateKeyframeGate(
         pose: simd_float4x4,
+        prevPose: simd_float4x4?,
         blurScore: Double,
         trackingState: String
     ) -> Bool {
         guard trackingState == "normal" else { return false }
         guard blurScore >= Self.blurSharpnessThreshold else { return false }
-        guard let prev = lastKeyframePose else { return true }
+        guard let prev = prevPose else { return true }
 
         let currPos = SIMD3<Float>(pose.columns.3.x, pose.columns.3.y, pose.columns.3.z)
         let prevPos = SIMD3<Float>(prev.columns.3.x, prev.columns.3.y, prev.columns.3.z)

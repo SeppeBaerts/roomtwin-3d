@@ -128,6 +128,16 @@ void main() {
       expect(ctrl.keyframes.length, 2);
       expect(ctrl.canReconstruct, false);
 
+      // Next capture after deletion must NOT reuse frame_002
+      final f3 = await ctrl.captureKeyframe();
+      expect(f3, isNotNull);
+      expect(f3!.frameId, 'frame_003');
+      expect(
+        ctrl.keyframes.map((k) => k.frameId).toList(),
+        ['frame_000', 'frame_002', 'frame_003'],
+      );
+      expect(ctrl.keyframes.map((k) => k.frameId).toSet().length, 3);
+
       await ctrl.stopScanSession();
       ctrl.dispose();
       await sim.disposeSession();

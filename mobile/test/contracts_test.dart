@@ -119,6 +119,19 @@ void main() {
       expect(UnitFormatter.formatVolume(63.5, UnitSystem.imperial), '2242.5 ft3');
       expect(UnitFormatter.formatErrorBound(2.54, UnitSystem.imperial), '+/- 1.0 in');
     });
+
+    test('handles negative lengths and non-finite values safely', () {
+      expect(UnitFormatter.formatLength(-0.5, UnitSystem.imperial), "-1' 8\"");
+      expect(UnitFormatter.formatLength(-0.001, UnitSystem.imperial), "0' 0\"");
+      expect(UnitFormatter.formatLength(-2.5, UnitSystem.metric), '-2.50 m');
+
+      expect(UnitFormatter.formatLength(double.nan, UnitSystem.metric), '--');
+      expect(UnitFormatter.formatLength(double.infinity, UnitSystem.imperial), '--');
+      expect(UnitFormatter.formatLengthCompact(double.nan, UnitSystem.metric), '--');
+      expect(UnitFormatter.formatArea(double.infinity, UnitSystem.imperial), '--');
+      expect(UnitFormatter.formatVolume(double.negativeInfinity, UnitSystem.metric), '--');
+      expect(UnitFormatter.formatErrorBound(double.nan, UnitSystem.imperial), '--');
+    });
   });
 }
 

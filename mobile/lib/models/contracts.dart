@@ -106,16 +106,20 @@ abstract final class UnitFormatter {
   static const double _cuMetersToCuFeet = 35.314666721;
 
   static String formatLength(double meters, UnitSystem units) {
+    if (!meters.isFinite) return '--';
     if (units == UnitSystem.metric) {
       return '${meters.toStringAsFixed(2)} m';
     }
-    final totalInches = (meters * _metersToFeet * 12.0).round();
+    final isNegative = meters < 0;
+    final totalInches = (meters.abs() * _metersToFeet * 12.0).round();
     final feet = totalInches ~/ 12;
     final inches = totalInches % 12;
-    return "$feet' $inches\"";
+    final prefix = (isNegative && totalInches > 0) ? '-' : '';
+    return "$prefix$feet' $inches\"";
   }
 
   static String formatLengthCompact(double meters, UnitSystem units) {
+    if (!meters.isFinite) return '--';
     if (units == UnitSystem.metric) {
       return '${meters.toStringAsFixed(2)}m';
     }
@@ -123,6 +127,7 @@ abstract final class UnitFormatter {
   }
 
   static String formatArea(double sqMeters, UnitSystem units) {
+    if (!sqMeters.isFinite) return '--';
     if (units == UnitSystem.metric) {
       return '${sqMeters.toStringAsFixed(2)} m2';
     }
@@ -130,6 +135,7 @@ abstract final class UnitFormatter {
   }
 
   static String formatVolume(double cuMeters, UnitSystem units) {
+    if (!cuMeters.isFinite) return '--';
     if (units == UnitSystem.metric) {
       return '${cuMeters.toStringAsFixed(2)} m3';
     }
@@ -137,6 +143,7 @@ abstract final class UnitFormatter {
   }
 
   static String formatErrorBound(double cm, UnitSystem units) {
+    if (!cm.isFinite) return '--';
     if (units == UnitSystem.metric) {
       return '+/- ${cm.toStringAsFixed(1)} cm';
     }

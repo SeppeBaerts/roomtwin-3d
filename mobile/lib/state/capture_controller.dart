@@ -96,6 +96,7 @@ class CaptureController extends ChangeNotifier {
   StreamSubscription<PoseUpdateEvent>? _poseSubscription;
   Timer? _pollTimer;
   bool _captureInFlight = false;
+  int _nextFrameSequence = 0;
 
   // Sensor & backend state
   DeviceCapabilities? capabilities;
@@ -205,6 +206,7 @@ class CaptureController extends ChangeNotifier {
     _sensorDriver ??= await resolveSensorDriver();
     keyframes.clear();
     visitedSectors.clear();
+    _nextFrameSequence = 0;
     latestPose = null;
     coverageRatio = 0.0;
     latestBlurScore = 0.0;
@@ -276,7 +278,8 @@ class CaptureController extends ChangeNotifier {
     }
     _captureInFlight = true;
     try {
-      final nextId = 'frame_${keyframes.length.toString().padLeft(3, '0')}';
+      final seq = _nextFrameSequence++;
+      final nextId = 'frame_${seq.toString().padLeft(3, '0')}';
       final frame = await _sensorDriver!.captureKeyframe(frameId: nextId);
       keyframes.add(frame);
       if (frame.poseC2w4x4 != null) {
@@ -558,6 +561,7 @@ class CaptureController extends ChangeNotifier {
   void dispose() {
     stopPolling();
     unawaited(_poseSubscription?.cancel());
+    unawaited(_sensorDriver?.disposeSession());
     _apiClient.close();
     super.dispose();
   }

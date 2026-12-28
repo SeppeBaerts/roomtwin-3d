@@ -5,6 +5,7 @@ import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.BitmapFactory
 import android.graphics.ImageFormat
 import android.graphics.Rect
 import android.graphics.YuvImage
@@ -26,6 +27,7 @@ import androidx.lifecycle.LifecycleOwner
 import com.google.ar.core.ArCoreApk
 import com.google.ar.core.Config
 import com.google.ar.core.Frame
+import com.google.ar.core.Plane
 import com.google.ar.core.Session
 import com.google.ar.core.TrackingState
 import com.google.ar.core.exceptions.CameraNotAvailableException
@@ -77,6 +79,7 @@ class DepthScannerPlugin :
         private const val BLUR_SHARPNESS_THRESHOLD = 65.0
         private const val POLL_INTERVAL_MS = 80L // ~12.5 Hz
         private const val SCENE_VIEWER_BASE = "https://arvr.google.com/scene-viewer/1.0"
+        private val FRAME_ID_REGEX = Regex("^[a-zA-Z0-9_-]{1,64}$")
     }
 
     private lateinit var appContext: Context
@@ -87,8 +90,9 @@ class DepthScannerPlugin :
     private var eventSink: EventChannel.EventSink? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private val workerExecutor = Executors.newSingleThreadExecutor()
+    private val sessionLock = Any()
 
-    // ARCore session state
+    // ARCore session state (guarded by sessionLock)
     private var arSession: Session? = null
     private val isArSessionRunning = AtomicBoolean(false)
     private var latestFrame: Frame? = null
@@ -278,10 +282,12 @@ class DepthScannerPlugin :
         }
 
         outputDirectory = targetDir
-        capturedFrameCount = 0
-        lastKeyframePoseColMajor = null
-        visitedYawSectors.clear()
-        latestBlurScore = 0.0
+        synchronized(sessionLock) {
+            capturedFrameCount = 0
+            lastKeyframePoseColMajor = null
+            visitedYawSectors.clear()
+            latestBlurScore = 0.0
+        }
 
         val supportsArCoreDepth = checkArCoreDepthSupport()
         if (requestedMode == "arcore_depth" && supportsArCoreDepth) {
@@ -312,22 +318,24 @@ class DepthScannerPlugin :
     }
 
     private fun startArCoreSession(enableDepth: Boolean) {
-        val session = arSession ?: Session(appContext)
-        val config = Config(session).apply {
-            planeFindingMode = Config.PlaneFindingMode.HORIZONTAL_AND_VERTICAL
-            focusMode = Config.FocusMode.AUTO
-            updateMode = Config.UpdateMode.LATEST_CAMERA_IMAGE
-            depthMode = if (enableDepth && session.isDepthModeSupported(Config.DepthMode.AUTOMATIC)) {
-                Config.DepthMode.AUTOMATIC
-            } else {
-                Config.DepthMode.DISABLED
+        synchronized(sessionLock) {
+            val session = arSession ?: Session(appContext)
+            val config = Config(session).apply {
+                planeFindingMode = Config.PlaneFindingMode.HORIZONTAL_AND_VERTICAL
+                focusMode = Config.FocusMode.AUTO
+                updateMode = Config.UpdateMode.LATEST_CAMERA_IMAGE
+                depthMode = if (enableDepth && session.isDepthModeSupported(Config.DepthMode.AUTOMATIC)) {
+                    Config.DepthMode.AUTOMATIC
+                } else {
+                    Config.DepthMode.DISABLED
+                }
             }
+            session.configure(config)
+            session.resume()
+            arSession = session
+            isArSessionRunning.set(true)
+            isCameraXRunning.set(false)
         }
-        session.configure(config)
-        session.resume()
-        arSession = session
-        isArSessionRunning.set(true)
-        isCameraXRunning.set(false)
         mainHandler.post(telemetryRunnable)
     }
 
@@ -374,10 +382,11 @@ class DepthScannerPlugin :
 
     private fun handleStopSession(result: MethodChannel.Result) {
         stopInternal()
+        val count = synchronized(sessionLock) { capturedFrameCount }
         result.success(
             mapOf(
                 "stopped" to true,
-                "capturedFrameCount" to capturedFrameCount
+                "capturedFrameCount" to count
             )
         )
     }
@@ -392,10 +401,12 @@ class DepthScannerPlugin :
         isArSessionRunning.set(false)
         isCameraXRunning.set(false)
         mainHandler.removeCallbacks(telemetryRunnable)
-        try {
-            arSession?.pause()
-        } catch (_: Exception) {
-            // Safe pause guard
+        synchronized(sessionLock) {
+            try {
+                arSession?.pause()
+            } catch (_: Exception) {
+                // Safe pause guard
+            }
         }
         try {
             cameraProvider?.unbindAll()
@@ -405,27 +416,36 @@ class DepthScannerPlugin :
     }
 
     private fun disposeInternal() {
-        try {
-            arSession?.close()
-        } catch (_: Exception) {
-            // Safe close guard
+        synchronized(sessionLock) {
+            try {
+                arSession?.close()
+            } catch (_: Exception) {
+                // Safe close guard
+            }
+            arSession = null
+            latestFrame = null
+            visitedYawSectors.clear()
+            lastKeyframePoseColMajor = null
         }
-        arSession = null
-        latestFrame = null
         cameraProvider = null
         imageCapture = null
-        visitedYawSectors.clear()
-        lastKeyframePoseColMajor = null
     }
 
     // MARK: - ARCore Frame Polling
 
     private fun pollArCoreFrame() {
-        val session = arSession ?: return
         if (!isArSessionRunning.get()) return
         try {
-            val frame = session.update()
-            latestFrame = frame
+            val frame: Frame
+            val estimatedFloorY: Double
+            synchronized(sessionLock) {
+                val session = arSession ?: return
+                if (!isArSessionRunning.get()) return
+                frame = session.update()
+                latestFrame = frame
+                estimatedFloorY = estimateFloorY(session)
+            }
+
             val camera = frame.camera
             val trackingState = mapTrackingState(camera.trackingState)
 
@@ -433,13 +453,13 @@ class DepthScannerPlugin :
             camera.displayOrientedPose.toMatrix(colMajor, 0)
             val rowMajor = colMajorToRowMajor(colMajor)
 
-            var blurScore = latestBlurScore
+            var blurScore = synchronized(sessionLock) { latestBlurScore }
             var nearestDistanceM = 0.0
 
             try {
                 frame.acquireCameraImage().use { rgbImage ->
                     blurScore = computeLaplacianVariance(rgbImage)
-                    latestBlurScore = blurScore
+                    synchronized(sessionLock) { latestBlurScore = blurScore }
                 }
             } catch (_: NotYetAvailableException) {
                 // Camera image not yet ready on first frame
@@ -456,8 +476,12 @@ class DepthScannerPlugin :
             }
 
             val sector = yawSector(colMajor)
-            val hadNewSector = visitedYawSectors.add(sector)
-            val coverageRatio = visitedYawSectors.size.toDouble() / YAW_SECTOR_COUNT.toDouble()
+            val hadNewSector: Boolean
+            val coverageRatio: Double
+            synchronized(sessionLock) {
+                hadNewSector = visitedYawSectors.add(sector)
+                coverageRatio = visitedYawSectors.size.toDouble() / YAW_SECTOR_COUNT.toDouble()
+            }
             val shouldCapture = evaluateKeyframeGate(colMajor, blurScore, trackingState)
             val guidance = buildGuidanceMessage(trackingState, blurScore, coverageRatio, shouldCapture)
             val timestampMs = System.currentTimeMillis()
@@ -468,7 +492,7 @@ class DepthScannerPlugin :
                     "timestampMs" to timestampMs,
                     "trackingState" to trackingState,
                     "poseC2w4x4" to rowMajor,
-                    "estimatedFloorY" to 0.0,
+                    "estimatedFloorY" to estimatedFloorY,
                     "nearestSurfaceDistanceM" to nearestDistanceM,
                     "coverageRatio" to coverageRatio,
                     "blurScore" to blurScore,
@@ -498,11 +522,39 @@ class DepthScannerPlugin :
         }
     }
 
+    private fun estimateFloorY(session: Session): Double {
+        return try {
+            val planes = session.getAllTrackables(Plane::class.java)
+            var lowestY = Double.POSITIVE_INFINITY
+            for (plane in planes) {
+                if (plane.trackingState == TrackingState.TRACKING &&
+                    plane.type == Plane.Type.HORIZONTAL_UPWARD_FACING
+                ) {
+                    val y = plane.centerPose.ty().toDouble()
+                    if (y < lowestY) lowestY = y
+                }
+            }
+            if (lowestY.isFinite()) lowestY else 0.0
+        } catch (_: Exception) {
+            0.0
+        }
+    }
+
     // MARK: - Keyframe Capture
 
     private fun handleCaptureKeyframe(call: MethodCall, result: MethodChannel.Result) {
-        val frameId = call.argument<String>("frameId")
-            ?: String.format(Locale.US, "frame_%03d", capturedFrameCount)
+        val nextDefaultId = synchronized(sessionLock) {
+            String.format(Locale.US, "frame_%03d", capturedFrameCount)
+        }
+        val frameId = call.argument<String>("frameId") ?: nextDefaultId
+        if (!FRAME_ID_REGEX.matches(frameId)) {
+            result.error(
+                "INVALID_ARGUMENT",
+                "frameId must match ^[a-zA-Z0-9_-]{1,64}$",
+                null
+            )
+            return
+        }
         val outDir = outputDirectory
         if (outDir == null) {
             result.error("SESSION_NOT_STARTED", "Call startSession before captureKeyframe.", null)
@@ -529,10 +581,12 @@ class DepthScannerPlugin :
         outDir: File,
         result: MethodChannel.Result
     ) {
-        val frame = latestFrame ?: try {
-            arSession?.update()
-        } catch (_: Exception) {
-            null
+        val frame = synchronized(sessionLock) {
+            latestFrame ?: try {
+                arSession?.update()
+            } catch (_: Exception) {
+                null
+            }
         }
         if (frame == null) {
             mainHandler.post {
@@ -606,9 +660,13 @@ class DepthScannerPlugin :
         val trackingState = mapTrackingState(camera.trackingState)
         val timestampMs = System.currentTimeMillis()
 
-        capturedFrameCount += 1
-        lastKeyframePoseColMajor = colMajor.copyOf()
-        visitedYawSectors.add(yawSector(colMajor))
+        val coverageRatio: Double
+        synchronized(sessionLock) {
+            capturedFrameCount += 1
+            lastKeyframePoseColMajor = colMajor.copyOf()
+            visitedYawSectors.add(yawSector(colMajor))
+            coverageRatio = visitedYawSectors.size.toDouble() / YAW_SECTOR_COUNT.toDouble()
+        }
 
         val payload = HashMap<String, Any>()
         payload["frameId"] = frameId
@@ -635,7 +693,7 @@ class DepthScannerPlugin :
                 "timestampMs" to timestampMs,
                 "trackingState" to trackingState,
                 "poseC2w4x4" to rowMajor,
-                "coverageRatio" to visitedYawSectors.size.toDouble() / YAW_SECTOR_COUNT.toDouble(),
+                "coverageRatio" to coverageRatio,
                 "blurScore" to blurScore,
                 "shouldCaptureKeyframe" to false,
                 "guidanceMessage" to "Keyframe $frameId captured. Continue panning slowly."
@@ -662,17 +720,23 @@ class DepthScannerPlugin :
             ContextCompat.getMainExecutor(appContext),
             object : ImageCapture.OnImageSavedCallback {
                 override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
-                    capturedFrameCount += 1
-                    val w = 1280
-                    val h = 720
-                    val focalPx = w * 0.85
+                    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    BitmapFactory.decodeFile(rgbFile.absolutePath, bounds)
+                    val w = if (bounds.outWidth > 0) bounds.outWidth else 1280
+                    val h = if (bounds.outHeight > 0) bounds.outHeight else 720
+                    val focalPx = max(w, h) * 0.85
+                    val blurScore: Double
+                    synchronized(sessionLock) {
+                        capturedFrameCount += 1
+                        blurScore = latestBlurScore
+                    }
                     result.success(
                         mapOf(
                             "frameId" to frameId,
                             "rgbPath" to rgbFile.absolutePath,
                             "timestampMs" to System.currentTimeMillis(),
                             "trackingState" to "limited",
-                            "blurScore" to latestBlurScore,
+                            "blurScore" to blurScore,
                             "intrinsics" to mapOf(
                                 "width" to w,
                                 "height" to h,
@@ -696,22 +760,27 @@ class DepthScannerPlugin :
     private fun analyzeFallbackImageProxy(imageProxy: ImageProxy) {
         try {
             val plane = imageProxy.planes.firstOrNull() ?: return
-            latestBlurScore = computeLaplacianVarianceFromBuffer(
+            val blurScore = computeLaplacianVarianceFromBuffer(
                 plane.buffer,
                 imageProxy.width,
                 imageProxy.height,
                 plane.rowStride,
                 plane.pixelStride
             )
+            val coverageRatio: Double
+            synchronized(sessionLock) {
+                latestBlurScore = blurScore
+                coverageRatio = visitedYawSectors.size.toDouble() / YAW_SECTOR_COUNT.toDouble()
+            }
             emitEvent(
                 mapOf(
                     "type" to "pose_update",
                     "timestampMs" to System.currentTimeMillis(),
                     "trackingState" to "limited",
                     "poseC2w4x4" to identityMatrix4x4(),
-                    "coverageRatio" to visitedYawSectors.size.toDouble() / YAW_SECTOR_COUNT.toDouble(),
-                    "blurScore" to latestBlurScore,
-                    "shouldCaptureKeyframe" to (latestBlurScore >= BLUR_SHARPNESS_THRESHOLD),
+                    "coverageRatio" to coverageRatio,
+                    "blurScore" to blurScore,
+                    "shouldCaptureKeyframe" to (blurScore >= BLUR_SHARPNESS_THRESHOLD),
                     "guidanceMessage" to "RGB fallback active. Capture overlapping views around the room."
                 )
             )
@@ -941,7 +1010,7 @@ class DepthScannerPlugin :
     ): Boolean {
         if (trackingState != "normal") return false
         if (blurScore < BLUR_SHARPNESS_THRESHOLD) return false
-        val prev = lastKeyframePoseColMajor ?: return true
+        val prev = synchronized(sessionLock) { lastKeyframePoseColMajor } ?: return true
 
         val dx = (currColMajor[12] - prev[12]).toDouble()
         val dy = (currColMajor[13] - prev[13]).toDouble()

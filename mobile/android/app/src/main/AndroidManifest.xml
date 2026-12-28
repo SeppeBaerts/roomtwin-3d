@@ -12,6 +12,15 @@
         android:name="android.hardware.camera.ar"
         android:required="false" />
 
+    <!-- Android 11+ (API 30+) package visibility for Google ARCore Scene Viewer & web links -->
+    <queries>
+        <package android:name="com.google.android.googlequicksearchbox" />
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="https" />
+        </intent>
+    </queries>
+
     <application
         android:label="RoomTwin 3D"
         android:name="${applicationName}"
