@@ -198,3 +198,34 @@ def test_portrait_480x640_rgb_only_and_aspect_safe_calibrate_scale(datasets_root
         assert 2.40 <= cal["measurements"]["summary"]["ceiling_height_m"] <= 3.40
         assert any("aspect-safe" in w.lower() for w in cal["warnings"])
 
+
+def test_low_light_clahe_and_floor_glare_trimmed_inpainting() -> None:
+    from app.pipeline.rgb_sfm import _preprocess_gray_for_features
+    from app.pipeline.texture_pbr import _inpaint_holes
+
+    # 1. Dim frame (mean < 95) gets gentle CLAHE contrast boost; bright frame is untouched
+    rng = np.random.default_rng(19)
+    dim_gray = np.clip(rng.normal(62.0, 9.0, (120, 160)), 25, 110).astype(np.uint8)
+    dim_out = _preprocess_gray_for_features(dim_gray)
+    assert float(dim_out.std()) > float(dim_gray.std()) * 1.25
+
+    bright_gray = np.clip(rng.normal(145.0, 18.0, (120, 160)), 90, 220).astype(np.uint8)
+    bright_out = _preprocess_gray_for_features(bright_gray)
+    assert np.array_equal(bright_out, bright_gray)
+
+    # 2. Large unobserved rgb_only floor hole bordering bright glare fills with warm interior median, not near-white
+    h, w = 256, 256
+    rgb = np.full((h, w, 3), [132, 112, 92], dtype=np.uint8)
+    valid = np.zeros((h, w), dtype=bool)
+    # Observed interior warm wood floor (top 35%)
+    valid[:90, :] = True
+    # Bright window/wall glare strip right along the hole boundary (top 15% brightest pixels)
+    rgb[76:90, :] = [245, 244, 240]
+    filled = _inpaint_holes(rgb, valid, fallback_color=(168, 134, 96), is_floor=True, is_rgbd=False)
+    hole_patch = filled[120:, :]
+    hole_lum = 0.299 * hole_patch[..., 0] + 0.587 * hole_patch[..., 1] + 0.114 * hole_patch[..., 2]
+    assert float(np.median(hole_lum)) < 165.0, f"Floor hole washed out near-white: {np.median(hole_lum):.1f}"
+    assert float((hole_lum > 220.0).mean()) == 0.0
+    assert float(hole_patch.std()) > 1.5, "Large filled floor region should have subtle organic variation"
+
+

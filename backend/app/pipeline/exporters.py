@@ -393,10 +393,10 @@ def _synthesize_procedural_pbr_maps(
     seed_base = (color_rgb[0] * 73 + color_rgb[1] * 151 + color_rgb[2] * 283) % 10000
 
     if canon == "sky_daylight":
-        # Luminous sunlit sky gradient: warm horizon at bottom (v=1) to crisp daylight blue at top (v=0)
-        sky_top = np.array([150.0, 204.0, 246.0], dtype=np.float32)
-        sky_mid = np.array([208.0, 232.0, 250.0], dtype=np.float32)
-        sky_bot = np.array([248.0, 243.0, 230.0], dtype=np.float32)
+        # Vivid natural daylight sky gradient: crisp cerulean top (v=0) to warm bright horizon (v=1)
+        sky_top = np.array([110.0, 174.0, 238.0], dtype=np.float32)
+        sky_mid = np.array([168.0, 210.0, 245.0], dtype=np.float32)
+        sky_bot = np.array([228.0, 238.0, 246.0], dtype=np.float32)
         t_top = np.clip(v / 0.55, 0.0, 1.0)[..., None]
         t_bot = np.clip((v - 0.55) / 0.45, 0.0, 1.0)[..., None]
         grad = np.where(
@@ -404,22 +404,23 @@ def _synthesize_procedural_pbr_maps(
             sky_top * (1.0 - t_top) + sky_mid * t_top,
             sky_mid * (1.0 - t_bot) + sky_bot * t_bot,
         )
-        # Soft organic high-altitude cloud wisps via low-frequency fBM
+        # Soft sunlit high-altitude cloud wisps via low-frequency fBM
         cloud = _tileable_fbm(size, [(3, 2, 0.55), (6, 4, 0.30), (12, 8, 0.15)], seed=42)
-        grad = np.clip(grad + (cloud[..., None] - 0.5) * 16.0, 0, 255).astype(np.uint8)
+        wisp = np.clip((cloud - 0.48) * 1.85, 0.0, 1.0)[..., None] * (1.0 - 0.35 * v[..., None])
+        grad = np.clip(grad + wisp * np.array([18.0, 20.0, 22.0], dtype=np.float32), 0, 255).astype(np.uint8)
         nrm = np.full((size, size, 3), [128, 128, 255], dtype=np.uint8)
         mr = np.full((size, size, 3), [255, 230, 0], dtype=np.uint8)
         ao = np.full((size, size, 3), 255, dtype=np.uint8)
         return PBRMaterialMaps("window_sky_daylight", grad, nrm, mr, ao)
 
     if canon == "fabric":
-        # Soft matte woven boucle/linen: fine organic diffuse speckle, low normal relief, zero stripes/plaid
+        # Soft matte woven boucle/linen: fine organic diffuse speckle, silky-low normal relief, zero stripes/plaid
         coarse = _tileable_fbm(size, [(6, 6, 0.45), (14, 14, 0.35), (28, 28, 0.20)], seed=seed_base + 11)
         speckle = _tileable_value_noise(size, 52, 52, seed=seed_base + 37)
         h_field = 0.65 * coarse + 0.35 * speckle
         shade = 0.980 + 0.040 * (h_field - 0.5)  # ~4% subtle organic variation
-        albedo = np.clip(base_col[None, None, :] * shade[..., None], 16, 248).astype(np.uint8)
-        n_strength = 0.30
+        albedo = np.clip(base_col[None, None, :] * shade[..., None], 16, 252).astype(np.uint8)
+        n_strength = 0.13
         r_var = 0.04
         r_target = float(np.clip(roughness, 0.85, 0.92))
         m_target = float(np.clip(metallic, 0.0, 0.04))
@@ -519,6 +520,18 @@ def _merge_boxes(
     )
 
 
+def _srgb_to_linear(c_srgb: float) -> float:
+    """Convert normalized sRGB channel [0, 1] to linear RGB per IEC 61966-2-1 (glTF 2.0 & USD spec)."""
+    c = min(1.0, max(0.0, float(c_srgb)))
+    return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+
+
+def _linear_to_srgb(c_lin: float) -> float:
+    """Convert normalized linear RGB channel [0, 1] back to sRGB [0, 1]."""
+    c = min(1.0, max(0.0, float(c_lin)))
+    return c * 12.92 if c <= 0.0031308 else 1.055 * (c ** (1.0 / 2.4)) - 0.055
+
+
 class _GLBBuilder:
     """Minimal, spec-compliant binary glTF 2.0 builder with embedded PNG PBR textures."""
 
@@ -545,6 +558,7 @@ class _GLBBuilder:
         self._materials: list[dict[str, Any]] = []
         self._meshes: list[dict[str, Any]] = []
         self._nodes: list[dict[str, Any]] = []
+        self._proc_tex_cache: dict[str, tuple[int, int, int, int]] = {}
         self._proc_mat_cache: dict[tuple[str, tuple[int, int, int], int, int], int] = {}
 
     def _align4(self) -> None:
@@ -644,6 +658,28 @@ class _GLBBuilder:
         self._materials.append(mat)
         return idx
 
+    def _get_or_create_neutral_proc_textures(self, canon: str) -> tuple[int, int, int, int]:
+        """Bake ONE shared neutral white/grayscale fBM swatch texture set per canonical material kind."""
+        if canon in self._proc_tex_cache:
+            return self._proc_tex_cache[canon]
+        # Centered at (245, 245, 245) so subtle organic variation multiplies cleanly with exact baseColorFactor
+        ref_r = {"fabric": 0.88, "wood": 0.48, "marble": 0.27, "metal": 0.30, "lacquer": 0.60}.get(canon, 0.60)
+        pbr = _synthesize_procedural_pbr_maps(canon, (245, 245, 245), ref_r, 0.0, size=128)
+        # Re-normalize MR green around 245/255 and blue to 255 so per-material factors set exact roughness/metallic
+        g_raw = pbr.metallic_roughness[..., 1].astype(np.float32)
+        g_centered = np.clip(245.0 + (g_raw - float(np.mean(g_raw))) * 0.85, 224.0, 255.0).astype(np.uint8)
+        mr_neutral = np.empty_like(pbr.metallic_roughness)
+        mr_neutral[..., 0] = 255
+        mr_neutral[..., 1] = g_centered
+        mr_neutral[..., 2] = 255
+        base_tex = self.add_png_texture(pbr.base_color, sampler=1)
+        norm_tex = self.add_png_texture(pbr.normal_map, sampler=1)
+        mr_tex = self.add_png_texture(mr_neutral, sampler=1)
+        occ_tex = self.add_png_texture(pbr.occlusion, sampler=1)
+        tex_tuple = (base_tex, norm_tex, mr_tex, occ_tex)
+        self._proc_tex_cache[canon] = tex_tuple
+        return tex_tuple
+
     def add_procedural_pbr_material(
         self,
         name: str,
@@ -655,27 +691,51 @@ class _GLBBuilder:
         emissive_factor: tuple[float, float, float] | None = None,
         material_name: str | None = None,
     ) -> int:
-        # Canonicalize kind and quantize RGB/MR buckets so similar furniture/trim parts share one swatch set
         canon = _canonical_proc_kind(kind)
-        q_col = (
-            int(min(240, max(0, round(color_rgb[0] / 24.0) * 24))),
-            int(min(240, max(0, round(color_rgb[1] / 24.0) * 24))),
-            int(min(240, max(0, round(color_rgb[2] / 24.0) * 24))),
+        if emissive_factor is not None or canon == "sky_daylight":
+            pbr = _synthesize_procedural_pbr_maps(canon, color_rgb, roughness, metallic, size=128)
+            pbr.name = name
+            return self.add_pbr_material(
+                pbr,
+                double_sided=double_sided,
+                sampler=1,
+                emissive_factor=emissive_factor,
+                material_name=material_name,
+            )
+
+        rgb_exact = (
+            int(min(255, max(0, round(float(color_rgb[0]))))),
+            int(min(255, max(0, round(float(color_rgb[1]))))),
+            int(min(255, max(0, round(float(color_rgb[2]))))),
         )
-        key = (canon, q_col, int(round(roughness * 8)), int(round(metallic * 8)))
-        if emissive_factor is None and key in self._proc_mat_cache:
+        r_key = int(round(float(np.clip(roughness, 0.05, 1.0)) * 100))
+        m_key = int(round(float(np.clip(metallic, 0.0, 1.0)) * 100))
+        key = (canon, rgb_exact, r_key, m_key)
+        if key in self._proc_mat_cache:
             return self._proc_mat_cache[key]
-        pbr = _synthesize_procedural_pbr_maps(canon, q_col if emissive_factor is None else color_rgb, roughness, metallic, size=128)
-        pbr.name = name
-        idx = self.add_pbr_material(
-            pbr,
-            double_sided=double_sided,
-            sampler=1,
-            emissive_factor=emissive_factor,
-            material_name=material_name,
-        )
-        if emissive_factor is None:
-            self._proc_mat_cache[key] = idx
+
+        base_tex, norm_tex, mr_tex, occ_tex = self._get_or_create_neutral_proc_textures(canon)
+        # Convert exact unquantized sRGB furniture color to glTF 2.0 linear baseColorFactor
+        base_factor = [round(_srgb_to_linear(c / 255.0), 5) for c in rgb_exact] + [1.0]
+        # Compensate slightly for neutral MR texture green channel centered at 245/255
+        r_fac = round(float(np.clip(roughness / (245.0 / 255.0), 0.08, 1.0)), 4)
+        m_fac = round(float(np.clip(metallic, 0.0, 1.0)), 4)
+        mat: dict[str, Any] = {
+            "name": material_name if material_name is not None else f"mat_{name}",
+            "doubleSided": bool(double_sided),
+            "pbrMetallicRoughness": {
+                "baseColorFactor": base_factor,
+                "baseColorTexture": {"index": base_tex},
+                "metallicRoughnessTexture": {"index": mr_tex},
+                "metallicFactor": m_fac,
+                "roughnessFactor": r_fac,
+            },
+            "normalTexture": {"index": norm_tex, "scale": 1.0},
+            "occlusionTexture": {"index": occ_tex, "strength": 0.85},
+        }
+        idx = len(self._materials)
+        self._materials.append(mat)
+        self._proc_mat_cache[key] = idx
         return idx
 
     def add_solid_material(
@@ -1048,11 +1108,11 @@ def _export_room_glb(scene: RoomScene, out_path: Path, measurements: dict[str, A
     sky_mat = builder.add_procedural_pbr_material(
         "window_sky_daylight",
         "sky_daylight",
-        (210, 234, 250),
+        (168, 210, 245),
         roughness=0.90,
         metallic=0.0,
         double_sided=False,
-        emissive_factor=(0.55, 0.62, 0.68),
+        emissive_factor=(0.34, 0.40, 0.46),
         material_name="window_sky_daylight",
     )
     casing_mat = builder.add_procedural_pbr_material("opening_casing", "lacquer", (242, 240, 235), roughness=0.58, metallic=0.02)
@@ -1477,7 +1537,7 @@ def _export_room_usdz(scene: RoomScene, out_path: Path) -> None:
             def Shader "PBRShader"
             {{
                 uniform token info:id = "UsdPreviewSurface"
-                color3f inputs:diffuseColor = ({rgb[0]:.3f}, {rgb[1]:.3f}, {rgb[2]:.3f})
+                color3f inputs:diffuseColor = ({rgb[0]:.4f}, {rgb[1]:.4f}, {rgb[2]:.4f})
                 float inputs:roughness = {roughness:.3f}
                 float inputs:metallic = 0.04
                 float inputs:opacity = {opacity:.3f}
@@ -1547,11 +1607,14 @@ def _export_room_usdz(scene: RoomScene, out_path: Path) -> None:
                 door_mat_path = add_color_mat("door_wood", (0.44, 0.30, 0.20), opacity=1.0, roughness=0.44)
             mesh_blocks.append(_usda_mesh_block(op.opening_id, op_pos, op_uv, op_idx, door_mat_path))
 
-    # Furniture boxes
+    # Furniture boxes (exact unquantized sRGB-to-linear matching GLB baseColorFactor)
     for furn in scene.furniture:
         p_pos, _, p_uv, p_idx = _make_box_geometry(furn.center_xyz, furn.dimensions_xyz)
         r, g, b = furn.dominant_color_rgb
-        fmat = add_color_mat(furn.object_id, (r / 255.0, g / 255.0, b / 255.0))
+        fmat = add_color_mat(
+            furn.object_id,
+            (_srgb_to_linear(r / 255.0), _srgb_to_linear(g / 255.0), _srgb_to_linear(b / 255.0)),
+        )
         mesh_blocks.append(_usda_mesh_block(furn.object_id, p_pos, p_uv, p_idx, fmat))
 
     usda = f'''#usda 1.0

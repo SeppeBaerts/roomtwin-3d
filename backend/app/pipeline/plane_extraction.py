@@ -480,9 +480,17 @@ def _detect_openings_on_walls(
         mid_rgb = grid[int(0.18 * gh) : int(0.88 * gh), :][mid_slice]
         if mid_rgb.size < 30:
             continue
-        med_rgb = np.median(mid_rgb.astype(np.float32), axis=0)
-        med_lum = float(0.299 * med_rgb[0] + 0.587 * med_rgb[1] + 0.114 * med_rgb[2])
+        mid_f = mid_rgb.astype(np.float32)
+        mid_lum_vals = 0.299 * mid_f[:, 0] + 0.587 * mid_f[:, 1] + 0.114 * mid_f[:, 2]
+        med_rgb = np.median(mid_f, axis=0)
+        med_lum = float(np.median(mid_lum_vals))
+        mad_lum = float(1.4826 * np.median(np.abs(mid_lum_vals - med_lum)))
         med_rmb = float(med_rgb[0] - med_rgb[2])
+
+        # Exposure-adaptive scaling: equals 1.0 for normal bright daylight rooms (med_lum >= 165),
+        # scales smoothly down for dimly-lit hallways and shaded rooms (e.g. avg RGB ~65/255).
+        is_dim_wall = med_lum < 115.0
+        exp_scale = float(np.clip(med_lum / 165.0, 0.28, 1.0)) if is_dim_wall else 1.0
 
         gf = grid.astype(np.float32)
         lum = 0.299 * gf[..., 0] + 0.587 * gf[..., 1] + 0.114 * gf[..., 2]
@@ -490,7 +498,19 @@ def _detect_openings_on_walls(
 
         # Window cue: cool daylight sky contrast (B > R), strictly rejecting warm sunlit plaster glare
         b_minus_r = gf[..., 2] - gf[..., 0]
-        sky_like = valid & (b_minus_r > sky_bmr_px_min) & (lum > 115.0)
+        eff_bmr_px_min = max(7.0, sky_bmr_px_min * exp_scale) if is_dim_wall else sky_bmr_px_min
+        eff_bmr_mean_min = max(6.0, sky_mean_bmr_min * exp_scale) if is_dim_wall else sky_mean_bmr_min
+        eff_win_px_lum = (
+            max(med_lum + max(10.0, 1.5 * mad_lum), 58.0) if is_dim_wall else 115.0
+        )
+        eff_win_patch_lum = (
+            max(med_lum + max(16.0, 2.2 * mad_lum), 68.0)
+            if is_dim_wall
+            else max(sky_lum_floor, med_lum + sky_lum_boost)
+        )
+        dark_frame_delta = max(20.0, 55.0 * exp_scale) if is_dim_wall else 55.0
+
+        sky_like = valid & (b_minus_r > eff_bmr_px_min) & (lum > eff_win_px_lum)
         sky_like[: max(1, int(0.02 * gh)), :] = False
         sky_like[int(0.95 * gh) :, :] = False
         sky_mask = ndimage.binary_closing(sky_like, iterations=3)
@@ -532,21 +552,30 @@ def _detect_openings_on_walls(
                 has_dark_frame = False
                 if ring_lum:
                     ring_arr = np.concatenate(ring_lum)
-                    if ring_arr.size > 0 and float(np.percentile(ring_arr, 25)) < med_lum - 55.0:
+                    if ring_arr.size > 0 and float(np.percentile(ring_arr, 25)) < med_lum - dark_frame_delta:
                         has_dark_frame = True
-                if not has_dark_frame and mean_lum > max(sky_lum_floor, med_lum + sky_lum_boost) and mean_bmr > sky_mean_bmr_min:
+                if not has_dark_frame and mean_lum > eff_win_patch_lum and mean_bmr > eff_bmr_mean_min:
                     score = area * (1.0 + max(mean_bmr, 0.0) / 35.0)
                     win_candidates.append((score, mean_bmr, wall, x0, x1, y0, y1, res))
 
-        # Door cue: floor-touching chromatic warm-wood panel (rejects same-hue shaded wall corners!)
+        # Door cue: floor-touching chromatic warm-wood panel (exposure-adaptive for dimly-lit rooms)
         r_minus_b = gf[..., 0] - gf[..., 2]
-        rmb_thresh = max(med_rmb + 12.0, 20.0)
+        if is_dim_wall:
+            door_diff_min = max(14.0, min(45.0, max(45.0 * exp_scale, 2.5 * mad_lum)))
+            door_lum_drop = max(8.0, min(24.0, max(24.0 * exp_scale, 1.8 * mad_lum)))
+            rmb_thresh = max(med_rmb + max(4.0, 12.0 * exp_scale), max(6.0, 20.0 * exp_scale))
+            rb_ratio_min = 1.12
+        else:
+            door_diff_min = 45.0
+            door_lum_drop = 24.0
+            rmb_thresh = max(med_rmb + 12.0, 20.0)
+            rb_ratio_min = 1.18
         dark_warm = (
             valid
-            & (diff > 45.0)
-            & (lum < med_lum - 24.0)
+            & (diff > door_diff_min)
+            & (lum < med_lum - door_lum_drop)
             & (r_minus_b >= rmb_thresh)
-            & (gf[..., 0] > gf[..., 2] * 1.18)
+            & (gf[..., 0] > gf[..., 2] * rb_ratio_min)
         )
         # Focus on plausible door vertical band [0.05..2.28 m] skipping floor seam strip
         y_bot_min = min(gh - 1, max(2, int(0.05 * res)))
@@ -692,12 +721,23 @@ def _distance_to_walls_xz(pts_xz: np.ndarray, walls: Sequence[WallGeometry]) -> 
     return min_d
 
 
-def _classify_furniture(dims: tuple[float, float, float], wall_dist: float, min_y: float) -> tuple[str, str, str]:
-    """Return (slug, human_label, category) from metric OBB dimensions."""
+def _classify_furniture(
+    dims: tuple[float, float, float],
+    wall_dist: float,
+    min_y: float,
+    low_ratio: float | None = None,
+    top_ratio: float | None = None,
+) -> tuple[str, str, str]:
+    """Return (slug, human_label, category) from metric OBB dimensions and vertical mass distribution."""
     sx, sy, sz = dims
     horiz_min = min(sx, sz)
     horiz_max = max(sx, sz)
     footprint = sx * sz
+    # Open leg space underneath (low_ratio < 0.28) vs solid plinth near floor (low_ratio >= 0.32)
+    is_open_under = low_ratio is not None and (
+        low_ratio < 0.20 or (low_ratio < 0.28 and top_ratio is not None and top_ratio >= 0.55)
+    )
+    is_solid_low = low_ratio is not None and low_ratio >= 0.32 and (top_ratio is None or top_ratio < 0.55)
     if sy >= 2.05 and horiz_max >= 1.4 and wall_dist <= 0.40:
         return "wardrobe", "Wardrobe", "storage"
     if 1.55 <= sy < 2.15 and horiz_max <= 1.25 and horiz_min <= 0.95:
@@ -709,10 +749,16 @@ def _classify_furniture(dims: tuple[float, float, float], wall_dist: float, min_
     if 1.70 <= horiz_max <= 2.35 and 0.78 <= sy <= 1.05 and horiz_min >= 0.80:
         if horiz_min >= 0.98 and sy >= 0.88:
             return "island", "Kitchen Island", "island"
+        if is_open_under and sy <= 0.86:
+            return "dining_table", "Dining Table", "table"
         return "sofa", "Sofa", "seating"
     if horiz_max >= 1.85 and 0.65 <= sy <= 1.05:
+        if is_open_under and sy <= 0.86:
+            return "dining_table", "Dining Table", "table"
         return "sofa", "Sofa", "seating"
     if 0.65 <= sy <= 0.88 and footprint >= 0.85:
+        if is_solid_low and horiz_max >= 1.60:
+            return "sofa", "Sofa", "seating"
         return "dining_table", "Dining Table", "table"
     if sy <= 0.56 and footprint >= 0.55:
         return "coffee_table", "Coffee Table", "table"
@@ -1205,8 +1251,13 @@ def _detect_furniture_clusters(
     walls: Sequence[WallGeometry],
     ceiling_height_m: float,
     is_rgbd: bool,
+    sfm_registered_frames: int | None = None,
+    total_frames: int | None = None,
 ) -> list[FurnitureGeometry]:
     """Cluster elevated interior points above Y = 0.05 m into semantic furniture objects."""
+    if not is_rgbd and sfm_registered_frames is not None and total_frames is not None and total_frames > 0:
+        if float(sfm_registered_frames) / float(total_frames) < 0.75:
+            return []
     min_cloud_pts = 300 if is_rgbd else 800
     if cloud.points.shape[0] < min_cloud_pts:
         return []
@@ -1330,11 +1381,9 @@ def _detect_furniture_clusters(
         min_corner_dist = min(math.hypot(cx_c - px, cz_c - pz) for px, pz in floor_poly) if floor_poly else 99.0
         pt_density = float(cnt) / max(vol, 0.05)
         if (
-            min_horiz < 0.42
-            and max_horiz < 0.85
-            and eff_sy > 0.85 * ceiling_height_m
-            and (min_wd < 0.25 or min_corner_dist < 0.60 or pt_density < 4500.0)
-        ):
+            (min_horiz < 0.50 and max_horiz < 0.90 and eff_sy > 1.80)
+            or (eff_sy > 0.78 * ceiling_height_m and footprint < 0.30)
+        ) and (min_wd < 0.35 or min_corner_dist < 0.75 or pt_density < 6000.0 or footprint < 0.30):
             continue
         clusters.append((vol, c_pts, c_cols, min_wd, p_min.copy(), p_max.copy()))
 
@@ -1353,7 +1402,12 @@ def _detect_furniture_clusters(
         cy = min_y + sy * 0.5
         cz = 0.5 * float(p_min[2] + p_max[2])
 
-        slug, label, category = _classify_furniture((sx, sy, sz), min_wd, min_y)
+        total_c_pts = max(int(c_pts.shape[0]), 1)
+        low_ratio = float(np.count_nonzero(c_pts[:, 1] < 0.45)) / total_c_pts
+        top_ratio = float(np.count_nonzero(c_pts[:, 1] >= max_y - 0.12)) / total_c_pts
+        slug, label, category = _classify_furniture(
+            (sx, sy, sz), min_wd, min_y, low_ratio=low_ratio, top_ratio=top_ratio
+        )
         obj_id = f"furniture_{slug}_{idx}"
         med_col = tuple(int(np.clip(c, 25, 245)) for c in np.median(c_cols, axis=0))
         parts = _build_multipart_furniture(c_pts, c_cols, (cx, cy, cz), (sx, sy, sz), slug)
@@ -1505,7 +1559,15 @@ def extract_room_architecture(
     openings = _detect_openings_on_walls(
         walls, frames, ceiling_height_m, is_rgbd=is_rgbd, sfm_registered_frames=sfm_registered_frames
     )
-    furniture = _detect_furniture_clusters(cloud, floor_poly, walls, ceiling_height_m, is_rgbd=is_rgbd)
+    furniture = _detect_furniture_clusters(
+        cloud,
+        floor_poly,
+        walls,
+        ceiling_height_m,
+        is_rgbd=is_rgbd,
+        sfm_registered_frames=sfm_registered_frames,
+        total_frames=len(frames),
+    )
 
     mean_residual_cm = round(float((floor_res + ceil_res + wall_res) / 3.0 * 100.0), 3)
     return floor_poly, round(ceiling_height_m, 4), walls, openings, furniture, mean_residual_cm
