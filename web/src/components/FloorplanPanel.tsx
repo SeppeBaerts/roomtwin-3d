@@ -200,6 +200,31 @@ export function FloorplanPanel({
               const isSelected = selectedEntity === item.mesh_node_name;
               const shortLabel = getFloorplanFurnitureLabel(item);
               const labelLayout = computeFloorplanLabelLayout(wx, wz, shortLabel, pxPerMeter);
+              const safePxPerM = Number.isFinite(pxPerMeter) && pxPerMeter > 0 ? pxPerMeter : 1;
+              const camDistPx = Math.hypot(cx - cameraXZ[0], cz - cameraXZ[1]) * safePxPerM;
+              let labelShiftX = 0;
+              let labelShiftZ = 0;
+              if (labelLayout.show && camDistPx < 14) {
+                const nudgeM = 10 / safePxPerM;
+                const cosY = Math.cos(item.yaw_rad);
+                const sinY = Math.sin(item.yaw_rad);
+                const dx = cameraXZ[0] - cx;
+                const dz = cameraXZ[1] - cz;
+                const localCamX = dx * cosY - dz * sinY;
+                const localCamZ = dx * sinY + dz * cosY;
+                if (wx >= wz) {
+                  labelShiftX = localCamX <= 0 ? nudgeM : -nudgeM;
+                } else {
+                  labelShiftZ = localCamZ <= 0 ? nudgeM : -nudgeM;
+                }
+              }
+              const labelTransform = labelLayout.rotated
+                ? labelShiftX !== 0 || labelShiftZ !== 0
+                  ? `translate(${labelShiftX} ${labelShiftZ}) rotate(-90)`
+                  : 'rotate(-90)'
+                : labelShiftX !== 0 || labelShiftZ !== 0
+                  ? `translate(${labelShiftX} ${labelShiftZ})`
+                  : undefined;
               return (
                 <g
                   key={item.object_id}
@@ -226,7 +251,7 @@ export function FloorplanPanel({
                       x={0}
                       y={labelLayout.fontSize * 0.34}
                       textAnchor="middle"
-                      transform={labelLayout.rotated ? 'rotate(-90)' : undefined}
+                      transform={labelTransform}
                       fill="#57534d"
                       fontSize={labelLayout.fontSize}
                       fontWeight={500}
@@ -375,7 +400,8 @@ export function FloorplanPanel({
               r={0.12}
               fill="#1c1b19"
               stroke="#ffffff"
-              strokeWidth={0.045}
+              strokeWidth={2.2}
+              vectorEffect="non-scaling-stroke"
             />
           </svg>
         )}

@@ -622,7 +622,7 @@ describe('RoomTwin 3D Studio App', () => {
     );
     expect(
       screen.getByText(
-        'Localhost URL detected -- open via your LAN IP or deployed URL to scan from a phone.',
+        'Localhost URL detected. Open via your LAN IP or deployed URL to scan from a phone.',
       ),
     ).toBeInTheDocument();
 
