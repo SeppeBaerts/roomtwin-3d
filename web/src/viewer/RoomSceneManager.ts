@@ -31,6 +31,7 @@ import {
   kelvinToHexColor,
   parsePoseC2W,
   polygonBoundsXZ,
+  shouldShowFloatingWallLabels,
   snapPointToCandidates,
   type HeroViewpoint,
   type SnapCandidate,
@@ -1964,12 +1965,9 @@ export class RoomSceneManager {
     const padY = 24;
 
     if (
-      this.showWallLabels &&
-      !this.measureActive &&
+      shouldShowFloatingWallLabels(this.cameraMode, this.showWallLabels, this.measureActive) &&
       this.measurements &&
-      this.glbLoaded &&
-      this.cameraMode !== 'photo' &&
-      this.cameraMode !== 'topdown'
+      this.glbLoaded
     ) {
       const camPos = this.activeCamera.position;
       const candidates: Array<{

@@ -1339,4 +1339,72 @@ export function computeCapturePhases(photoCount: number): CapturePhaseStatus[] {
   }));
 }
 
+/**
+ * Returns whether automatic floating wall-dimension pills should be projected in 3D.
+ * Auto-hides them in eye-level Walkthrough ('fpv'), Photo Match ('photo'), and Topdown ('topdown')
+ * so Walkthrough reads like calm interior photography while Dollhouse retains blueprint labels.
+ */
+export function shouldShowFloatingWallLabels(
+  cameraMode: 'fpv' | 'dollhouse' | 'topdown' | 'photo',
+  showWallLabels: boolean,
+  measureActive: boolean,
+): boolean {
+  if (!showWallLabels || measureActive) return false;
+  return cameraMode === 'dollhouse';
+}
 
+export interface FloorplanLabelLayout {
+  show: boolean;
+  rotated: boolean;
+  fontSize: number;
+}
+
+/**
+ * Computes whether and how to render a furniture micro-label inside its 2D floorplan box.
+ * Tall narrow pieces (h > w * 1.35, w >= 14px, h >= 34px) rotate -90 deg centered inside the box.
+ */
+export function computeFloorplanLabelLayout(
+  widthM: number,
+  depthM: number,
+  label: string,
+  pxPerMeter: number,
+): FloorplanLabelLayout {
+  if (
+    !label ||
+    !Number.isFinite(widthM) ||
+    !Number.isFinite(depthM) ||
+    !Number.isFinite(pxPerMeter) ||
+    widthM <= 0 ||
+    depthM <= 0 ||
+    pxPerMeter <= 0
+  ) {
+    return { show: false, rotated: false, fontSize: 0 };
+  }
+
+  const boxPxWidth = widthM * pxPerMeter;
+  const boxPxHeight = depthM * pxPerMeter;
+  const isTallNarrow =
+    boxPxHeight > boxPxWidth * 1.35 && boxPxWidth >= 14 && boxPxHeight >= 34;
+
+  const rotated = isTallNarrow;
+  const alongLen = rotated ? depthM : widthM;
+  const crossLen = rotated ? widthM : depthM;
+
+  if (!rotated && !shouldShowFloorplanLabel(widthM, depthM, pxPerMeter, 28, 14)) {
+    return { show: false, rotated: false, fontSize: 0 };
+  }
+
+  const maxFontForAlong = (alongLen * 0.9) / Math.max(1, label.length * 0.56);
+  const maxFontForCross = crossLen * (rotated ? 0.58 : 0.42);
+  const baseFont = rotated
+    ? Math.min(0.14, Math.max(0.095, crossLen * 0.34))
+    : Math.min(0.16, Math.max(0.085, Math.min(widthM, depthM) * 0.25));
+  const fontSize = Math.min(baseFont, maxFontForAlong, maxFontForCross);
+  const fits = fontSize >= 0.068 && label.length * fontSize * 0.56 <= alongLen * 0.96;
+
+  return {
+    show: fits,
+    rotated: fits && rotated,
+    fontSize: fits ? fontSize : 0,
+  };
+}

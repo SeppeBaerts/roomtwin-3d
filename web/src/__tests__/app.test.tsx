@@ -32,6 +32,7 @@ vi.mock('../viewer/RoomSceneManager', () => ({
 }));
 
 import { App } from '../App';
+import { ArHandoffDialog, isLoopbackUrl } from '../components/ArHandoffDialog';
 
 const MOCK_DATASETS: DatasetInfo[] = [
   {
@@ -535,5 +536,107 @@ describe('RoomTwin 3D Studio App', () => {
     await user.click(screen.getByRole('tab', { name: 'Photo' }));
     expect(screen.getByRole('button', { name: 'Fit' })).toHaveAttribute('aria-pressed', 'true');
     expect(screen.getByRole('button', { name: 'Fill' })).toHaveAttribute('aria-pressed', 'false');
+
+    // Crossfade stays transparent (no is-fit-split class)
+    expect(document.querySelector('.photo-comparison-layer')).not.toHaveClass('is-fit-split');
+    // Fit + Split Wipe adds calm matte letterbox backing
+    await user.click(screen.getByRole('button', { name: 'Split Wipe' }));
+    expect(document.querySelector('.photo-comparison-layer')).toHaveClass('is-fit-split');
+    // Fill + Split Wipe removes matte letterbox backing
+    await user.click(screen.getByRole('button', { name: 'Fill' }));
+    expect(document.querySelector('.photo-comparison-layer')).not.toHaveClass('is-fit-split');
+  });
+
+  it('renders rotated Console micro-label for tall narrow floorplan boxes', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes('/api/datasets')) {
+          return Promise.resolve(
+            new Response(JSON.stringify({ datasets: MOCK_DATASETS }), { status: 200 }),
+          );
+        }
+        if (url.includes('/api/sessions/from-dataset/')) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                ...COMPLETED_SESSION,
+                measurements: {
+                  ...COMPLETED_SESSION.measurements!,
+                  furniture: [
+                    ...COMPLETED_SESSION.measurements!.furniture,
+                    {
+                      object_id: 'furniture_console_0',
+                      label: 'Media Console',
+                      category: 'storage',
+                      mesh_node_name: 'furniture_console_0',
+                      center_xyz: [-2.2, 0.35, 0],
+                      dimensions_xyz: [0.42, 0.65, 1.6],
+                      yaw_rad: 0,
+                      confidence: 0.93,
+                    },
+                  ],
+                },
+              }),
+              { status: 202 },
+            ),
+          );
+        }
+        return Promise.resolve(new Response(JSON.stringify({ sessions: [] }), { status: 200 }));
+      }),
+    );
+
+    const user = userEvent.setup();
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByText('Modern Living Room')).toBeInTheDocument();
+    });
+    await user.click(screen.getByRole('button', { name: 'Reconstruct 3D Room' }));
+    await waitFor(() => {
+      expect(screen.getAllByRole('tab', { name: 'Floorplan' })[0]).toBeInTheDocument();
+    });
+    await user.click(screen.getAllByRole('tab', { name: 'Floorplan' })[0]);
+    const svg = screen.getByRole('img', { name: 'Interactive metric room floorplan' });
+    const consoleText = within(svg).getByText('Console');
+    expect(consoleText).toHaveAttribute('transform', 'rotate(-90)');
+  });
+
+  it('detects loopback hostnames and renders calm muted phone-scan hint in ArHandoffDialog', () => {
+    expect(isLoopbackUrl('http://localhost:8000/?session=1')).toBe(true);
+    expect(isLoopbackUrl('http://127.0.0.1:8000/?session=1')).toBe(true);
+    expect(isLoopbackUrl('http://[::1]:8000/?session=1')).toBe(true);
+    expect(isLoopbackUrl('https://roomtwin.example.com/?session=1')).toBe(false);
+    expect(isLoopbackUrl('not-a-url')).toBe(false);
+
+    const { rerender } = render(
+      <ArHandoffDialog
+        open={true}
+        onClose={vi.fn()}
+        roomTitle="Living Room"
+        roomUrl="http://127.0.0.1:8000/?session=demo"
+        usdzHref="/models/room.usdz"
+        glbHref="/models/room.glb"
+        sceneViewerHref={null}
+      />,
+    );
+    expect(
+      screen.getByText(
+        'Localhost URL detected -- open via your LAN IP or deployed URL to scan from a phone.',
+      ),
+    ).toBeInTheDocument();
+
+    rerender(
+      <ArHandoffDialog
+        open={true}
+        onClose={vi.fn()}
+        roomTitle="Living Room"
+        roomUrl="https://roomtwin.example.com/?session=demo"
+        usdzHref="/models/room.usdz"
+        glbHref="/models/room.glb"
+        sceneViewerHref={null}
+      />,
+    );
+    expect(screen.queryByText(/Localhost URL detected/i)).not.toBeInTheDocument();
   });
 });

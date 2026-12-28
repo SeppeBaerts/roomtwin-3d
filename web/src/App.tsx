@@ -686,7 +686,11 @@ export function App() {
 
               {cameraMode === 'photo' && activePhotoFrame ? (
                 <div
-                  className="photo-comparison-layer"
+                  className={`photo-comparison-layer ${
+                    photoFitMode === 'contain' && photoOverlayStyle === 'split'
+                      ? 'is-fit-split'
+                      : ''
+                  }`}
                   aria-hidden="true"
                   style={
                     photoOverlayStyle === 'crossfade'
@@ -742,7 +746,13 @@ export function App() {
               ) : null}
 
               <ViewportOverlays
-                labels={cameraMode === 'topdown' ? [] : projectedLabels}
+                labels={
+                  cameraMode === 'topdown'
+                    ? []
+                    : cameraMode === 'fpv'
+                      ? projectedLabels.filter((l) => l.kind !== 'wall')
+                      : projectedLabels
+                }
                 touchReticle={
                   measureActive && cameraMode !== 'topdown' && cameraMode !== 'photo'
                     ? touchReticle
