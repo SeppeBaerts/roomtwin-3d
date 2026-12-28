@@ -1,0 +1,1810 @@
+import * as THREE from 'three';
+import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
+import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
+import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import { PLYLoader } from 'three/examples/jsm/loaders/PLYLoader.js';
+import type {
+  CameraMode,
+  CameraViewFrame,
+  LightingAtmosphere,
+  MeasurementAnnotation,
+  ProjectedLabel,
+  RenderMode,
+  RoomMeasurements,
+  UnitSystem,
+  Vec2,
+  Vec3,
+  ViewerDebugState,
+} from '../types/contracts';
+import {
+  clampPointInsidePolygonXZ,
+  computeMatchedVerticalFovDeg,
+  extractSnapCandidates,
+  findInteriorSeedXZ,
+  kelvinToHexColor,
+  parsePoseC2W,
+  polygonBoundsXZ,
+  snapPointToCandidates,
+  type SnapCandidate,
+} from '../utils/geometry';
+import { formatLength, formatUncertainty } from '../utils/units';
+
+const EYE_HEIGHT_M = 1.65;
+const FPV_MOVE_SPEED = 2.6;
+const FPV_WALL_MARGIN_M = 0.28;
+const DEFAULT_EXPOSURE = 1.1;
+
+const DEPTH_VERTEX_SHADER = /* glsl */ `
+  varying float vViewDepth;
+  void main() {
+    vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
+    vViewDepth = -mvPosition.z;
+    gl_Position = projectionMatrix * mvPosition;
+  }
+`;
+
+const DEPTH_FRAGMENT_SHADER = /* glsl */ `
+  uniform float uNearDepth;
+  uniform float uFarDepth;
+  varying float vViewDepth;
+
+  vec3 turboColormap(float x) {
+    const vec4 kRedVec4 = vec4(0.13572138, 4.61539260, -42.66032258, 132.13108234);
+    const vec4 kGreenVec4 = vec4(0.09140261, 2.19418839, 4.84296658, -14.18503333);
+    const vec4 kBlueVec4 = vec4(0.10667330, 12.64194608, -60.58204836, 110.36276771);
+    const vec2 kRedVec2 = vec2(-152.94239396, 59.28637943);
+    const vec2 kGreenVec2 = vec2(4.27729857, 2.82956604);
+    const vec2 kBlueVec2 = vec2(-89.90310912, 27.34824973);
+
+    x = clamp(x, 0.0, 1.0);
+    vec4 v4 = vec4(1.0, x, x * x, x * x * x);
+    vec2 v2 = v4.zw * v4.z;
+    return clamp(vec3(
+      dot(v4, kRedVec4) + dot(v2, kRedVec2),
+      dot(v4, kGreenVec4) + dot(v2, kGreenVec2),
+      dot(v4, kBlueVec4) + dot(v2, kBlueVec2)
+    ), 0.0, 1.0);
+  }
+
+  void main() {
+    float t = clamp((vViewDepth - uNearDepth) / max(0.001, uFarDepth - uNearDepth), 0.0, 1.0);
+    vec3 color = turboColormap(1.0 - t);
+    gl_FragColor = vec4(color, 1.0);
+  }
+`;
+
+export interface RoomSceneCallbacks {
+  onEntitySelect?: (nodeName: string | null) => void;
+  onMeasurePick?: (pointA: Vec3, pointB: Vec3) => void;
+  onPendingPointChange?: (pointA: Vec3 | null) => void;
+  onProjectedLabelsChange?: (labels: ProjectedLabel[]) => void;
+  onLoadStateChange?: (state: {
+    glbLoaded: boolean;
+    plyLoaded: boolean;
+    error: string | null;
+    meshCount: number;
+    vertexCount: number;
+    triangleCount: number;
+  }) => void;
+}
+
+interface OriginalMaterialRecord {
+  material: THREE.Material | THREE.Material[];
+  castShadow: boolean;
+  receiveShadow: boolean;
+}
+
+interface CameraAnimation {
+  startTime: number;
+  durationMs: number;
+  startPos: THREE.Vector3;
+  endPos: THREE.Vector3;
+  startTarget: THREE.Vector3;
+  endTarget: THREE.Vector3;
+  startFov: number;
+  endFov: number;
+}
+
+export class RoomSceneManager {
+  private readonly container: HTMLElement;
+  private readonly callbacks: RoomSceneCallbacks;
+
+  private renderer: THREE.WebGLRenderer | null = null;
+  private scene: THREE.Scene;
+  private perspectiveCamera: THREE.PerspectiveCamera;
+  private orthoCamera: THREE.OrthographicCamera;
+  private activeCamera: THREE.Camera;
+  private orbitControls: OrbitControls | null = null;
+  private pmremGenerator: THREE.PMREMGenerator | null = null;
+  private envRT: THREE.WebGLRenderTarget | null = null;
+
+  private stageGroup = new THREE.Group();
+  private roomGroup = new THREE.Group();
+  private lightGroup = new THREE.Group();
+  private pointCloudGroup = new THREE.Group();
+  private measureGroup = new THREE.Group();
+  private reticleGroup = new THREE.Group();
+  private highlightHelper: THREE.BoxHelper | null = null;
+
+  private semanticNodes = new Map<string, THREE.Object3D>();
+  private ceilingNodes: THREE.Object3D[] = [];
+  private wallNodes: THREE.Object3D[] = [];
+  private floorMeshes: THREE.Mesh[] = [];
+  private roomMeshes: THREE.Mesh[] = [];
+  private originalMaterials = new Map<THREE.Mesh, OriginalMaterialRecord>();
+
+  private sharedClayMaterial: THREE.MeshStandardMaterial;
+  private sharedDepthMaterial: THREE.ShaderMaterial;
+  private sharedWireframeShellMaterial: THREE.MeshBasicMaterial;
+  private wireframeOverlayGroup = new THREE.Group();
+
+  private cameraMode: CameraMode = 'dollhouse';
+  private renderMode: RenderMode = 'pbr';
+  private lighting: LightingAtmosphere = 'daylight';
+  private exposure = DEFAULT_EXPOSURE;
+  private ceilingCutaway = true;
+  private ceilingHidden = false;
+  private showWallLabels = true;
+  private unitSystem: UnitSystem = 'metric';
+
+  private sessionId: string | null = null;
+  private plyUrl: string | null = null;
+  private measurements: RoomMeasurements | null = null;
+  private annotations: MeasurementAnnotation[] = [];
+  private photoFrames: CameraViewFrame[] = [];
+  private activePhotoFrameId: string | null = null;
+  private snapCandidates: SnapCandidate[] = [];
+
+  private measureActive = false;
+  private snapToCorners = true;
+  private pendingPointA: Vec3 | null = null;
+  private hoverPoint: Vec3 | null = null;
+  private hoverSnapped = false;
+  private hoverSnapLabel: string | null = null;
+  private selectedEntity: string | null = null;
+
+  private glbLoaded = false;
+  private plyLoaded = false;
+  private plyLoading = false;
+  private webglError: string | null = null;
+  private meshCount = 0;
+  private vertexCount = 0;
+  private triangleCount = 0;
+
+  // First-person state
+  private fpvPos = new THREE.Vector3(0, EYE_HEIGHT_M, 1.4);
+  private fpvTargetPos = new THREE.Vector3(0, EYE_HEIGHT_M, 1.4);
+  private fpvYaw = 0;
+  private fpvPitch = -0.05;
+  private fpvTargetYaw = 0;
+  private fpvTargetPitch = -0.05;
+  private pressedKeys = new Set<string>();
+  private isPointerDown = false;
+  private pointerLastPos = { x: 0, y: 0 };
+  private pointerMovedDist = 0;
+  private cameraAnim: CameraAnimation | null = null;
+
+  private raycaster = new THREE.Raycaster();
+  private pointerNdc = new THREE.Vector2();
+  private resizeObserver: ResizeObserver | null = null;
+  private rafId: number | null = null;
+  private lastFrameTime = performance.now();
+  private lastLabelEmitTime = 0;
+  private disposed = false;
+
+  private loadToken = 0;
+
+  constructor(container: HTMLElement, callbacks: RoomSceneCallbacks = {}) {
+    this.container = container;
+    this.callbacks = callbacks;
+
+    this.scene = new THREE.Scene();
+    this.scene.background = new THREE.Color('#0b0c0e');
+
+    const width = Math.max(1, container.clientWidth || 1280);
+    const height = Math.max(1, container.clientHeight || 720);
+
+    this.perspectiveCamera = new THREE.PerspectiveCamera(56, width / height, 0.05, 120);
+    this.perspectiveCamera.position.set(5.4, 4.8, 5.6);
+
+    const frustum = 6;
+    const aspect = width / height;
+    this.orthoCamera = new THREE.OrthographicCamera(
+      (-frustum * aspect) / 2,
+      (frustum * aspect) / 2,
+      frustum / 2,
+      -frustum / 2,
+      0.05,
+      100,
+    );
+    this.orthoCamera.position.set(0, 12, 0);
+    this.orthoCamera.up.set(0, 0, -1);
+    this.orthoCamera.lookAt(0, 0, 0);
+
+    this.activeCamera = this.perspectiveCamera;
+
+    this.sharedClayMaterial = new THREE.MeshStandardMaterial({
+      color: new THREE.Color('#d9d3c9'),
+      roughness: 0.92,
+      metalness: 0.0,
+    });
+
+    this.sharedDepthMaterial = new THREE.ShaderMaterial({
+      vertexShader: DEPTH_VERTEX_SHADER,
+      fragmentShader: DEPTH_FRAGMENT_SHADER,
+      uniforms: {
+        uNearDepth: { value: 0.35 },
+        uFarDepth: { value: 9.0 },
+      },
+    });
+
+    this.sharedWireframeShellMaterial = new THREE.MeshBasicMaterial({
+      color: new THREE.Color('#13161b'),
+      polygonOffset: true,
+      polygonOffsetFactor: 1,
+      polygonOffsetUnits: 1,
+    });
+
+    this.scene.add(this.stageGroup);
+    this.scene.add(this.lightGroup);
+    this.scene.add(this.roomGroup);
+    this.scene.add(this.wireframeOverlayGroup);
+    this.scene.add(this.pointCloudGroup);
+    this.scene.add(this.measureGroup);
+    this.scene.add(this.reticleGroup);
+
+    this.buildWelcomeStage();
+    this.buildReticle();
+    this.rebuildLighting();
+    this.initRenderer(width, height);
+    this.bindEvents();
+    this.exposeDebugHook();
+    this.animate();
+  }
+
+  private initRenderer(width: number, height: number): void {
+    try {
+      const renderer = new THREE.WebGLRenderer({
+        antialias: true,
+        powerPreference: 'high-performance',
+        preserveDrawingBuffer: true,
+      });
+      renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+      renderer.setSize(width, height);
+      renderer.outputColorSpace = THREE.SRGBColorSpace;
+      renderer.toneMapping = THREE.ACESFilmicToneMapping;
+      renderer.toneMappingExposure = this.exposure;
+      renderer.shadowMap.enabled = true;
+      renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+
+      this.container.appendChild(renderer.domElement);
+      this.renderer = renderer;
+
+      // Physically-based HDRI IBL environment via RoomEnvironment
+      this.pmremGenerator = new THREE.PMREMGenerator(renderer);
+      this.pmremGenerator.compileEquirectangularShader();
+      const roomEnv = new RoomEnvironment();
+      this.envRT = this.pmremGenerator.fromScene(roomEnv, 0.04);
+      this.scene.environment = this.envRT.texture;
+      roomEnv.dispose();
+
+      const controls = new OrbitControls(this.perspectiveCamera, renderer.domElement);
+      controls.enableDamping = true;
+      controls.dampingFactor = 0.07;
+      controls.maxDistance = 28;
+      controls.minDistance = 0.6;
+      controls.maxPolarAngle = Math.PI * 0.495;
+      controls.target.set(0, 1.15, 0);
+      controls.update();
+      this.orbitControls = controls;
+      this.updateControlsMode();
+    } catch (err) {
+      this.webglError =
+        err instanceof Error
+          ? `WebGL2 renderer unavailable: ${err.message}`
+          : 'WebGL2 renderer could not be initialized in this browser context.';
+      this.notifyLoadState();
+    }
+  }
+
+  private buildWelcomeStage(): void {
+    this.clearGroup(this.stageGroup);
+    const grid = new THREE.GridHelper(18, 36, 0x3b352c, 0x1c1f26);
+    grid.position.y = 0;
+    const mat = grid.material as THREE.Material;
+    mat.transparent = true;
+    mat.opacity = 0.65;
+    this.stageGroup.add(grid);
+
+    const floorPlane = new THREE.Mesh(
+      new THREE.PlaneGeometry(18, 18),
+      new THREE.MeshStandardMaterial({
+        color: '#101216',
+        roughness: 0.94,
+        metalness: 0.04,
+      }),
+    );
+    floorPlane.rotation.x = -Math.PI / 2;
+    floorPlane.position.y = -0.004;
+    floorPlane.receiveShadow = true;
+    this.stageGroup.add(floorPlane);
+
+    const originRing = new THREE.Mesh(
+      new THREE.RingGeometry(0.45, 0.48, 48),
+      new THREE.MeshBasicMaterial({
+        color: '#e6a84c',
+        transparent: true,
+        opacity: 0.55,
+        side: THREE.DoubleSide,
+      }),
+    );
+    originRing.rotation.x = -Math.PI / 2;
+    originRing.position.y = 0.002;
+    this.stageGroup.add(originRing);
+  }
+
+  private buildReticle(): void {
+    this.clearGroup(this.reticleGroup);
+    const ring = new THREE.Mesh(
+      new THREE.RingGeometry(0.045, 0.072, 24),
+      new THREE.MeshBasicMaterial({
+        color: '#e6a84c',
+        side: THREE.DoubleSide,
+        depthTest: false,
+        transparent: true,
+        opacity: 0.95,
+      }),
+    );
+    ring.name = 'reticle_ring';
+
+    const dot = new THREE.Mesh(
+      new THREE.SphereGeometry(0.018, 14, 14),
+      new THREE.MeshBasicMaterial({
+        color: '#f5efe6',
+        depthTest: false,
+      }),
+    );
+    dot.name = 'reticle_dot';
+
+    this.reticleGroup.add(ring);
+    this.reticleGroup.add(dot);
+    this.reticleGroup.visible = false;
+  }
+
+  private clearGroup(group: THREE.Group): void {
+    while (group.children.length > 0) {
+      const child = group.children[0];
+      group.remove(child);
+      child.traverse((obj) => {
+        if (obj instanceof THREE.Mesh || obj instanceof THREE.Line || obj instanceof THREE.Points) {
+          obj.geometry?.dispose();
+          if (Array.isArray(obj.material)) {
+            obj.material.forEach((m) => {
+              if (
+                m !== this.sharedClayMaterial &&
+                m !== this.sharedDepthMaterial &&
+                m !== this.sharedWireframeShellMaterial
+              ) {
+                m.dispose();
+              }
+            });
+          } else if (
+            obj.material &&
+            obj.material !== this.sharedClayMaterial &&
+            obj.material !== this.sharedDepthMaterial &&
+            obj.material !== this.sharedWireframeShellMaterial
+          ) {
+            obj.material.dispose();
+          }
+        }
+      });
+    }
+  }
+
+  private rebuildLighting(): void {
+    this.clearGroup(this.lightGroup);
+
+    const bounds = polygonBoundsXZ(this.measurements?.floor_polygon_xz ?? []);
+    const ceilH = this.measurements?.summary.ceiling_height_m ?? 2.8;
+    const portals = this.measurements?.light_portals ?? [];
+
+    const preset = this.lighting;
+    let bgHex = '#0b0c0e';
+    let hemiSky = 0xdbeafe;
+    let hemiGround = 0x5c4c3a;
+    let hemiIntensity = 0.72;
+    let keyColor = kelvinToHexColor(5600);
+    let keyIntensity = 2.4;
+    let keyElevation = 0.68;
+    let fillIntensity = 0.55;
+    let portalBoost = 1.0;
+
+    if (preset === 'golden_hour') {
+      bgHex = '#0e0c0a';
+      hemiSky = 0xffcfa0;
+      hemiGround = 0x4b3524;
+      hemiIntensity = 0.58;
+      keyColor = kelvinToHexColor(3400);
+      keyIntensity = 2.95;
+      keyElevation = 0.32;
+      fillIntensity = 0.48;
+      portalBoost = 1.35;
+    } else if (preset === 'evening_warm') {
+      bgHex = '#07080c';
+      hemiSky = 0x3b4d71;
+      hemiGround = 0x3b2a1e;
+      hemiIntensity = 0.38;
+      keyColor = kelvinToHexColor(2700);
+      keyIntensity = 0.75;
+      keyElevation = 0.85;
+      fillIntensity = 0.95;
+      portalBoost = 0.25;
+    } else if (preset === 'studio_neutral') {
+      bgHex = '#101216';
+      hemiSky = 0xf4f6f8;
+      hemiGround = 0x6b7078;
+      hemiIntensity = 0.95;
+      keyColor = kelvinToHexColor(5000);
+      keyIntensity = 1.75;
+      keyElevation = 0.78;
+      fillIntensity = 0.75;
+      portalBoost = 0.65;
+    }
+
+    this.scene.background = new THREE.Color(bgHex);
+
+    const hemi = new THREE.HemisphereLight(hemiSky, hemiGround, hemiIntensity);
+    hemi.position.set(bounds.centerX, ceilH + 2.0, bounds.centerZ);
+    this.lightGroup.add(hemi);
+
+    // Compute directional sunlight vector from primary window portal if available
+    const keyLight = new THREE.DirectionalLight(keyColor, keyIntensity);
+    keyLight.castShadow = true;
+    keyLight.shadow.mapSize.set(2048, 2048);
+    const pad = Math.max(bounds.width, bounds.depth) * 0.85 + 1.5;
+    keyLight.shadow.camera.left = -pad;
+    keyLight.shadow.camera.right = pad;
+    keyLight.shadow.camera.top = pad;
+    keyLight.shadow.camera.bottom = -pad;
+    keyLight.shadow.camera.near = 0.5;
+    keyLight.shadow.camera.far = 28;
+    keyLight.shadow.bias = -0.0005;
+    keyLight.shadow.normalBias = 0.025;
+
+    if (portals.length > 0 && preset !== 'evening_warm') {
+      const p = portals[0];
+      const invDir = new THREE.Vector3(-p.inward_normal[0], keyElevation, -p.inward_normal[2]).normalize();
+      keyLight.position.set(
+        bounds.centerX + invDir.x * 8.5,
+        Math.max(2.6, ceilH + invDir.y * 6.5),
+        bounds.centerZ + invDir.z * 8.5,
+      );
+    } else {
+      keyLight.position.set(
+        bounds.centerX + 4.8,
+        ceilH + 5.2 * keyElevation + 2.0,
+        bounds.centerZ + 4.2,
+      );
+    }
+    keyLight.target.position.set(bounds.centerX, 0.35, bounds.centerZ);
+    this.lightGroup.add(keyLight);
+    this.lightGroup.add(keyLight.target);
+
+    // Spawn physically inspired bounce point lights from window light_portals
+    const effectivePortals =
+      portals.length > 0
+        ? portals
+        : (this.measurements?.openings
+            .filter((o) => o.opening_type === 'window')
+            .map((o) => {
+              const wall = this.measurements?.walls.find((w) => w.wall_id === o.wall_id);
+              return {
+                portal_id: o.opening_id,
+                position_xyz: o.center_xyz,
+                inward_normal: wall?.inward_normal ?? ([0, 0, -1] as Vec3),
+                width_m: o.width_m,
+                height_m: o.height_m,
+                intensity: 1.6,
+                color_kelvin: preset === 'golden_hour' ? 3500 : 5600,
+              };
+            }) ?? []);
+
+    effectivePortals.forEach((portal) => {
+      const kelvin =
+        preset === 'golden_hour'
+          ? Math.min(portal.color_kelvin, 3600)
+          : preset === 'evening_warm'
+            ? 4800
+            : preset === 'studio_neutral'
+              ? 5200
+              : portal.color_kelvin;
+      const bounceColor = kelvinToHexColor(kelvin);
+      const portalLight = new THREE.PointLight(
+        bounceColor,
+        Math.min(18, Math.max(1.2, portal.intensity * 4.5 * portalBoost)),
+        Math.max(bounds.width, bounds.depth) * 1.9,
+        2,
+      );
+      portalLight.position.set(
+        portal.position_xyz[0] + portal.inward_normal[0] * 0.48,
+        Math.max(0.8, portal.position_xyz[1]),
+        portal.position_xyz[2] + portal.inward_normal[2] * 0.48,
+      );
+      this.lightGroup.add(portalLight);
+    });
+
+    // Subtle interior pendant / ceiling fill light so interior corners retain tonal detail
+    const fillColor =
+      preset === 'evening_warm'
+        ? kelvinToHexColor(2700)
+        : preset === 'golden_hour'
+          ? kelvinToHexColor(3600)
+          : kelvinToHexColor(4600);
+    const interiorFill = new THREE.PointLight(
+      fillColor,
+      (preset === 'evening_warm' ? 14 : 6.5) * fillIntensity,
+      Math.max(bounds.width, bounds.depth) * 2.4,
+      2,
+    );
+    interiorFill.position.set(bounds.centerX, Math.max(1.5, ceilH - 0.35), bounds.centerZ);
+    this.lightGroup.add(interiorFill);
+
+    if (preset === 'evening_warm') {
+      // Secondary warm accent bounce near corners for cozy architectural mood
+      const accentPositions: Vec3[] = [
+        [bounds.minX + 0.9, 1.35, bounds.minZ + 0.9],
+        [bounds.maxX - 0.9, 1.35, bounds.maxZ - 0.9],
+      ];
+      accentPositions.forEach(([ax, ay, az]) => {
+        const lamp = new THREE.PointLight(kelvinToHexColor(2600), 6.2, 6.5, 2);
+        lamp.position.set(ax, ay, az);
+        this.lightGroup.add(lamp);
+      });
+    }
+  }
+
+  public async loadSession(params: {
+    sessionId: string;
+    glbUrl: string;
+    plyUrl: string | null;
+    measurements: RoomMeasurements | null;
+    photoFrames: CameraViewFrame[];
+  }): Promise<void> {
+    const token = ++this.loadToken;
+    this.sessionId = params.sessionId;
+    this.plyUrl = params.plyUrl;
+    this.measurements = params.measurements;
+    this.annotations = params.measurements?.annotations ?? [];
+    this.photoFrames = params.photoFrames;
+    this.snapCandidates = extractSnapCandidates(params.measurements);
+    this.pendingPointA = null;
+    this.selectedEntity = null;
+    this.activePhotoFrameId = params.photoFrames[0]?.frame_id ?? null;
+    this.glbLoaded = false;
+    this.plyLoaded = false;
+    this.webglError = null;
+    this.notifyLoadState();
+
+    this.clearGroup(this.roomGroup);
+    this.clearGroup(this.wireframeOverlayGroup);
+    this.clearGroup(this.pointCloudGroup);
+    this.clearHighlight();
+    this.semanticNodes.clear();
+    this.ceilingNodes = [];
+    this.wallNodes = [];
+    this.floorMeshes = [];
+    this.roomMeshes = [];
+    this.originalMaterials.clear();
+
+    this.rebuildLighting();
+    this.rebuildMeasurementMeshes();
+
+    const loader = new GLTFLoader();
+    try {
+      const gltf = await loader.loadAsync(params.glbUrl);
+      if (this.disposed || token !== this.loadToken) return;
+
+      this.stageGroup.visible = false;
+      this.roomGroup.add(gltf.scene);
+
+      const maxAniso = this.renderer?.capabilities.getMaxAnisotropy() ?? 8;
+      let meshCount = 0;
+      let vertexCount = 0;
+      let triangleCount = 0;
+
+      // Index semantic nodes per CONTRACTS.md §3.2
+      gltf.scene.traverse((obj) => {
+        const name = obj.name || '';
+        if (name) {
+          this.semanticNodes.set(name, obj);
+          if (name === 'ceiling' || name.startsWith('ceiling_')) {
+            this.ceilingNodes.push(obj);
+          } else if (name.startsWith('wall_')) {
+            this.wallNodes.push(obj);
+          }
+        }
+      });
+
+      gltf.scene.traverse((obj) => {
+        if (!(obj instanceof THREE.Mesh)) return;
+        meshCount += 1;
+
+        const semanticName = this.findSemanticAncestorName(obj);
+        obj.userData.semanticName = semanticName;
+
+        const isCeiling = semanticName === 'ceiling' || semanticName.startsWith('ceiling_');
+        const isFloor = semanticName === 'floor' || semanticName.startsWith('floor_');
+        const isWindow = semanticName.startsWith('window_');
+        const isFurniture = semanticName.startsWith('furniture_');
+
+        if (isFloor) {
+          this.floorMeshes.push(obj);
+        }
+        this.roomMeshes.push(obj);
+
+        const posAttr = obj.geometry.getAttribute('position');
+        if (posAttr) {
+          vertexCount += posAttr.count;
+        }
+        if (obj.geometry.index) {
+          triangleCount += Math.round(obj.geometry.index.count / 3);
+        } else if (posAttr) {
+          triangleCount += Math.round(posAttr.count / 3);
+        }
+
+        const castShadow = !isWindow && !isFloor;
+        const receiveShadow = !isWindow;
+        obj.castShadow = castShadow;
+        obj.receiveShadow = receiveShadow;
+
+        // Ensure aoMap receives uv1 if glTF packed single uv channel
+        if (
+          !obj.geometry.getAttribute('uv1') &&
+          obj.geometry.getAttribute('uv')
+        ) {
+          obj.geometry.setAttribute('uv1', obj.geometry.getAttribute('uv'));
+        }
+
+        const materials = Array.isArray(obj.material) ? obj.material : [obj.material];
+        materials.forEach((mat) => {
+          if (mat instanceof THREE.MeshStandardMaterial) {
+            const textures = [
+              mat.map,
+              mat.normalMap,
+              mat.roughnessMap,
+              mat.metalnessMap,
+              mat.aoMap,
+              mat.emissiveMap,
+            ];
+            textures.forEach((tex) => {
+              if (tex) {
+                tex.anisotropy = maxAniso;
+                tex.needsUpdate = true;
+              }
+            });
+
+            if (isWindow) {
+              mat.transparent = true;
+              mat.opacity = Math.min(mat.opacity, 0.34);
+              mat.depthWrite = false;
+              mat.roughness = 0.06;
+              mat.metalness = 0.12;
+              mat.envMapIntensity = 1.6;
+            } else if (isCeiling) {
+              mat.envMapIntensity = 0.38;
+            } else if (isFloor) {
+              mat.envMapIntensity = 0.72;
+            } else if (isFurniture) {
+              mat.envMapIntensity = 0.65;
+            } else {
+              mat.envMapIntensity = 0.48;
+            }
+            mat.needsUpdate = true;
+          }
+        });
+
+        this.originalMaterials.set(obj, {
+          material: obj.material,
+          castShadow,
+          receiveShadow,
+        });
+      });
+
+      this.meshCount = meshCount;
+      this.vertexCount = vertexCount;
+      this.triangleCount = triangleCount;
+      this.glbLoaded = true;
+
+      this.buildWireframeOverlay();
+      this.applyRenderMode();
+      this.frameCameraForMode(this.cameraMode, false);
+      this.updateCeilingVisibility();
+      this.notifyLoadState();
+
+      if (this.renderMode === 'pointcloud') {
+        void this.ensurePointCloudLoaded();
+      }
+    } catch (err) {
+      if (this.disposed || token !== this.loadToken) return;
+      this.stageGroup.visible = true;
+      this.webglError =
+        err instanceof Error ? `Failed to load 3D model: ${err.message}` : 'Failed to load room.glb.';
+      this.notifyLoadState();
+    }
+  }
+
+  public clearSession(): void {
+    this.loadToken += 1;
+    this.sessionId = null;
+    this.plyUrl = null;
+    this.measurements = null;
+    this.annotations = [];
+    this.photoFrames = [];
+    this.snapCandidates = [];
+    this.pendingPointA = null;
+    this.selectedEntity = null;
+    this.glbLoaded = false;
+    this.plyLoaded = false;
+    this.webglError = null;
+    this.meshCount = 0;
+    this.vertexCount = 0;
+    this.triangleCount = 0;
+
+    this.clearGroup(this.roomGroup);
+    this.clearGroup(this.wireframeOverlayGroup);
+    this.clearGroup(this.pointCloudGroup);
+    this.clearGroup(this.measureGroup);
+    this.clearHighlight();
+    this.semanticNodes.clear();
+    this.ceilingNodes = [];
+    this.wallNodes = [];
+    this.floorMeshes = [];
+    this.roomMeshes = [];
+    this.originalMaterials.clear();
+
+    this.stageGroup.visible = true;
+    this.rebuildLighting();
+    this.notifyLoadState();
+  }
+
+  private findSemanticAncestorName(obj: THREE.Object3D): string {
+    let curr: THREE.Object3D | null = obj;
+    while (curr) {
+      const n = curr.name || '';
+      if (
+        n === 'floor' ||
+        n.startsWith('floor_') ||
+        n === 'ceiling' ||
+        n.startsWith('ceiling_') ||
+        n.startsWith('wall_') ||
+        n.startsWith('window_') ||
+        n.startsWith('door_') ||
+        n.startsWith('furniture_') ||
+        n.startsWith('trim_')
+      ) {
+        return n;
+      }
+      curr = curr.parent;
+    }
+    return obj.name || 'room';
+  }
+
+  private buildWireframeOverlay(): void {
+    this.clearGroup(this.wireframeOverlayGroup);
+    this.roomMeshes.forEach((mesh) => {
+      const edges = new THREE.EdgesGeometry(mesh.geometry, 24);
+      const lineMat = new THREE.LineBasicMaterial({
+        color: mesh.userData.semanticName?.startsWith('furniture_') ? '#e6a84c' : '#cbd5e1',
+        transparent: true,
+        opacity: 0.72,
+      });
+      const lines = new THREE.LineSegments(edges, lineMat);
+      mesh.updateWorldMatrix(true, false);
+      lines.applyMatrix4(mesh.matrixWorld);
+      lines.userData.semanticName = mesh.userData.semanticName;
+      this.wireframeOverlayGroup.add(lines);
+    });
+    this.wireframeOverlayGroup.visible = this.renderMode === 'wireframe';
+  }
+
+  private async ensurePointCloudLoaded(): Promise<void> {
+    if (this.plyLoaded || this.plyLoading) return;
+    this.plyLoading = true;
+    const token = this.loadToken;
+    this.clearGroup(this.pointCloudGroup);
+
+    try {
+      if (this.plyUrl) {
+        const loader = new PLYLoader();
+        const geometry = await loader.loadAsync(this.plyUrl);
+        if (this.disposed || token !== this.loadToken) return;
+        const hasColor = Boolean(geometry.getAttribute('color'));
+        const mat = new THREE.PointsMaterial({
+          size: 0.032,
+          sizeAttenuation: true,
+          vertexColors: hasColor,
+          color: hasColor ? 0xffffff : 0xe6a84c,
+        });
+        const points = new THREE.Points(geometry, mat);
+        points.name = 'room_pointcloud';
+        this.pointCloudGroup.add(points);
+        this.plyLoaded = true;
+        this.notifyLoadState();
+        this.pointCloudGroup.visible = this.renderMode === 'pointcloud';
+        return;
+      }
+    } catch {
+      // Fall back to vertex sampling from loaded GLB so Point Cloud mode still works gracefully
+    } finally {
+      this.plyLoading = false;
+    }
+
+    if (this.roomMeshes.length > 0 && token === this.loadToken) {
+      const positions: number[] = [];
+      const colors: number[] = [];
+      const tmpV = new THREE.Vector3();
+      const tmpC = new THREE.Color('#d8d3c9');
+      this.roomMeshes.forEach((mesh) => {
+        const pos = mesh.geometry.getAttribute('position');
+        if (!pos) return;
+        mesh.updateWorldMatrix(true, false);
+        const step = Math.max(1, Math.floor(pos.count / 1200));
+        const sem = String(mesh.userData.semanticName || '');
+        if (sem.startsWith('wall_')) tmpC.set('#d6cfc4');
+        else if (sem.startsWith('floor')) tmpC.set('#9c7b58');
+        else if (sem.startsWith('furniture_')) tmpC.set('#e6a84c');
+        else if (sem.startsWith('window_')) tmpC.set('#93c5fd');
+        else tmpC.set('#cbd5e1');
+
+        for (let i = 0; i < pos.count; i += step) {
+          tmpV.fromBufferAttribute(pos, i).applyMatrix4(mesh.matrixWorld);
+          positions.push(tmpV.x, tmpV.y, tmpV.z);
+          colors.push(tmpC.r, tmpC.g, tmpC.b);
+        }
+      });
+      const fallbackGeo = new THREE.BufferGeometry();
+      fallbackGeo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+      fallbackGeo.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+      const points = new THREE.Points(
+        fallbackGeo,
+        new THREE.PointsMaterial({ size: 0.04, sizeAttenuation: true, vertexColors: true }),
+      );
+      this.pointCloudGroup.add(points);
+      this.plyLoaded = true;
+      this.pointCloudGroup.visible = this.renderMode === 'pointcloud';
+      this.notifyLoadState();
+    }
+  }
+
+  public setRenderMode(mode: RenderMode): void {
+    this.renderMode = mode;
+    if (mode === 'pointcloud') {
+      void this.ensurePointCloudLoaded();
+    }
+    this.applyRenderMode();
+  }
+
+  private applyRenderMode(): void {
+    const isPC = this.renderMode === 'pointcloud';
+    const isWire = this.renderMode === 'wireframe';
+
+    this.roomGroup.visible = !isPC;
+    this.pointCloudGroup.visible = isPC;
+    this.wireframeOverlayGroup.visible = isWire;
+
+    this.roomMeshes.forEach((mesh) => {
+      const rec = this.originalMaterials.get(mesh);
+      if (!rec) return;
+
+      if (this.renderMode === 'pbr') {
+        mesh.material = rec.material;
+        mesh.castShadow = rec.castShadow;
+        mesh.receiveShadow = rec.receiveShadow;
+      } else if (this.renderMode === 'clay') {
+        mesh.material = this.sharedClayMaterial;
+        mesh.castShadow = rec.castShadow;
+        mesh.receiveShadow = true;
+      } else if (this.renderMode === 'depth') {
+        mesh.material = this.sharedDepthMaterial;
+        mesh.castShadow = false;
+        mesh.receiveShadow = false;
+      } else if (this.renderMode === 'wireframe') {
+        mesh.material = this.sharedWireframeShellMaterial;
+        mesh.castShadow = false;
+        mesh.receiveShadow = false;
+      }
+    });
+
+    this.updateCeilingVisibility();
+  }
+
+  public setLighting(preset: LightingAtmosphere): void {
+    this.lighting = preset;
+    this.rebuildLighting();
+  }
+
+  public setExposure(exposure: number): void {
+    const clamped = Math.min(1.8, Math.max(0.6, exposure));
+    this.exposure = clamped;
+    if (this.renderer) {
+      this.renderer.toneMappingExposure = clamped;
+    }
+  }
+
+  public setCeilingCutaway(enabled: boolean): void {
+    this.ceilingCutaway = enabled;
+    this.updateCeilingVisibility();
+  }
+
+  public setShowWallLabels(show: boolean): void {
+    this.showWallLabels = show;
+  }
+
+  public setUnitSystem(unit: UnitSystem): void {
+    this.unitSystem = unit;
+  }
+
+  public setMeasureActive(active: boolean): void {
+    this.measureActive = active;
+    if (!active) {
+      this.pendingPointA = null;
+      this.hoverPoint = null;
+      this.reticleGroup.visible = false;
+      this.callbacks.onPendingPointChange?.(null);
+      this.rebuildMeasurementMeshes();
+    }
+    if (this.renderer) {
+      this.renderer.domElement.style.cursor = active ? 'crosshair' : 'grab';
+    }
+  }
+
+  public setSnapToCorners(enabled: boolean): void {
+    this.snapToCorners = enabled;
+  }
+
+  public cancelPendingMeasurement(): void {
+    this.pendingPointA = null;
+    this.callbacks.onPendingPointChange?.(null);
+    this.rebuildMeasurementMeshes();
+  }
+
+  public setAnnotations(annotations: MeasurementAnnotation[]): void {
+    this.annotations = annotations;
+    this.rebuildMeasurementMeshes();
+  }
+
+  private rebuildMeasurementMeshes(): void {
+    this.clearGroup(this.measureGroup);
+
+    const addLineAndEndpoints = (a: Vec3, b: Vec3, colorHex: string, radius = 0.022) => {
+      const va = new THREE.Vector3(...a);
+      const vb = new THREE.Vector3(...b);
+      const dist = va.distanceTo(vb);
+
+      const sphereGeo = new THREE.SphereGeometry(radius * 1.45, 16, 16);
+      const sphereMat = new THREE.MeshBasicMaterial({ color: colorHex, depthTest: false });
+      const sa = new THREE.Mesh(sphereGeo, sphereMat);
+      sa.position.copy(va);
+      sa.renderOrder = 10;
+      const sb = new THREE.Mesh(sphereGeo, sphereMat);
+      sb.position.copy(vb);
+      sb.renderOrder = 10;
+      this.measureGroup.add(sa, sb);
+
+      if (dist > 0.005) {
+        const dir = vb.clone().sub(va).normalize();
+        const cylGeo = new THREE.CylinderGeometry(radius * 0.42, radius * 0.42, dist, 10);
+        const cylMat = new THREE.MeshBasicMaterial({
+          color: colorHex,
+          depthTest: false,
+          transparent: true,
+          opacity: 0.94,
+        });
+        const cyl = new THREE.Mesh(cylGeo, cylMat);
+        cyl.position.copy(va).addScaledVector(dir, dist * 0.5);
+        cyl.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir);
+        cyl.renderOrder = 9;
+        this.measureGroup.add(cyl);
+      }
+    };
+
+    this.annotations.forEach((ann) => {
+      addLineAndEndpoints(ann.snapped_point_a, ann.snapped_point_b, '#e6a84c', 0.02);
+    });
+
+    if (this.pendingPointA) {
+      const sa = new THREE.Mesh(
+        new THREE.SphereGeometry(0.032, 16, 16),
+        new THREE.MeshBasicMaterial({ color: '#f5efe6', depthTest: false }),
+      );
+      sa.position.set(...this.pendingPointA);
+      sa.renderOrder = 11;
+      this.measureGroup.add(sa);
+
+      if (this.hoverPoint) {
+        addLineAndEndpoints(this.pendingPointA, this.hoverPoint, '#f5efe6', 0.015);
+      }
+    }
+  }
+
+  public setCameraMode(mode: CameraMode): void {
+    if (this.cameraMode === mode) return;
+    this.cameraMode = mode;
+    this.updateControlsMode();
+    this.frameCameraForMode(mode, true);
+    this.updateCeilingVisibility();
+  }
+
+  private updateControlsMode(): void {
+    if (this.cameraMode === 'topdown') {
+      this.activeCamera = this.orthoCamera;
+      if (this.orbitControls) {
+        this.orbitControls.enabled = false;
+      }
+    } else if (this.cameraMode === 'dollhouse') {
+      this.activeCamera = this.perspectiveCamera;
+      if (this.orbitControls) {
+        this.orbitControls.enabled = true;
+        this.orbitControls.enableRotate = true;
+        this.orbitControls.enablePan = true;
+        this.orbitControls.enableZoom = true;
+        this.orbitControls.maxPolarAngle = Math.PI * 0.495;
+      }
+    } else {
+      this.activeCamera = this.perspectiveCamera;
+      if (this.orbitControls) {
+        this.orbitControls.enabled = false;
+      }
+    }
+  }
+
+  private frameCameraForMode(mode: CameraMode, animate: boolean): void {
+    const polygon = this.measurements?.floor_polygon_xz ?? [];
+    const bounds = polygonBoundsXZ(polygon);
+    const ceilH = this.measurements?.summary.ceiling_height_m ?? 2.8;
+
+    if (mode === 'topdown') {
+      const span = Math.max(bounds.width, bounds.depth) * 1.28;
+      const w = Math.max(1, this.container.clientWidth || 1280);
+      const h = Math.max(1, this.container.clientHeight || 720);
+      const aspect = w / h;
+      if (aspect >= 1) {
+        this.orthoCamera.top = span * 0.5;
+        this.orthoCamera.bottom = -span * 0.5;
+        this.orthoCamera.left = -span * 0.5 * aspect;
+        this.orthoCamera.right = span * 0.5 * aspect;
+      } else {
+        this.orthoCamera.left = -span * 0.5;
+        this.orthoCamera.right = span * 0.5;
+        this.orthoCamera.top = (span * 0.5) / aspect;
+        this.orthoCamera.bottom = (-span * 0.5) / aspect;
+      }
+      this.orthoCamera.position.set(bounds.centerX, ceilH + 10, bounds.centerZ);
+      this.orthoCamera.up.set(0, 0, -1);
+      this.orthoCamera.lookAt(bounds.centerX, 0, bounds.centerZ);
+      this.orthoCamera.updateProjectionMatrix();
+      this.cameraAnim = null;
+      return;
+    }
+
+    if (mode === 'dollhouse') {
+      const dist = Math.max(bounds.width, bounds.depth) * 1.22;
+      const endPos = new THREE.Vector3(
+        bounds.centerX + dist * 0.72,
+        ceilH + dist * 0.62,
+        bounds.centerZ + dist * 0.82,
+      );
+      const endTarget = new THREE.Vector3(bounds.centerX, ceilH * 0.36, bounds.centerZ);
+      if (animate) {
+        this.startCameraAnim(endPos, endTarget, 52, 420);
+      } else {
+        this.perspectiveCamera.position.copy(endPos);
+        this.perspectiveCamera.fov = 52;
+        this.perspectiveCamera.updateProjectionMatrix();
+        this.perspectiveCamera.lookAt(endTarget);
+        if (this.orbitControls) {
+          this.orbitControls.target.copy(endTarget);
+          this.orbitControls.update();
+        }
+      }
+      return;
+    }
+
+    if (mode === 'fpv') {
+      const seed = polygon.length >= 3 ? findInteriorSeedXZ(polygon) : ([0, 1.2] as Vec2);
+      const clamped = clampPointInsidePolygonXZ(seed[0], seed[1] + bounds.depth * 0.2, polygon, FPV_WALL_MARGIN_M);
+      const targetPos = new THREE.Vector3(clamped[0], EYE_HEIGHT_M, clamped[1]);
+      this.fpvTargetPos.copy(targetPos);
+      this.fpvPos.copy(targetPos);
+      const lookVec = new THREE.Vector3(bounds.centerX - clamped[0], -0.1, bounds.centerZ - bounds.depth * 0.25 - clamped[1]);
+      this.fpvTargetYaw = Math.atan2(-lookVec.x, -lookVec.z);
+      this.fpvTargetPitch = -0.06;
+      this.fpvYaw = this.fpvTargetYaw;
+      this.fpvPitch = this.fpvTargetPitch;
+
+      const lookTarget = targetPos.clone().add(this.getFpvForward());
+      if (animate) {
+        this.startCameraAnim(targetPos, lookTarget, 64, 420);
+      } else {
+        this.perspectiveCamera.position.copy(targetPos);
+        this.perspectiveCamera.fov = 64;
+        this.perspectiveCamera.updateProjectionMatrix();
+        this.perspectiveCamera.lookAt(lookTarget);
+      }
+      return;
+    }
+
+    if (mode === 'photo') {
+      const frame =
+        this.photoFrames.find((f) => f.frame_id === this.activePhotoFrameId) ?? this.photoFrames[0];
+      if (frame) {
+        this.applyPhotoFrameCamera(frame, animate);
+      }
+    }
+  }
+
+  public setPhotoFrames(frames: CameraViewFrame[]): void {
+    this.photoFrames = frames;
+    if (!this.activePhotoFrameId && frames.length > 0) {
+      this.activePhotoFrameId = frames[0].frame_id;
+    }
+  }
+
+  public setPhotoFrame(frameId: string | null): void {
+    this.activePhotoFrameId = frameId;
+    if (!frameId) return;
+    const frame = this.photoFrames.find((f) => f.frame_id === frameId);
+    if (frame) {
+      if (this.cameraMode !== 'photo') {
+        this.cameraMode = 'photo';
+        this.updateControlsMode();
+      }
+      this.applyPhotoFrameCamera(frame, true);
+      this.updateCeilingVisibility();
+    }
+  }
+
+  private applyPhotoFrameCamera(frame: CameraViewFrame, animate: boolean): void {
+    const parsed = parsePoseC2W(frame.pose_c2w_4x4, 2.5);
+    const vpAspect =
+      (this.container.clientWidth || 1280) / Math.max(1, this.container.clientHeight || 720);
+    const fovDeg = computeMatchedVerticalFovDeg(frame.intrinsics, vpAspect);
+    if (animate) {
+      this.startCameraAnim(parsed.position, parsed.lookTarget, fovDeg, 450);
+    } else {
+      this.cameraAnim = null;
+      this.perspectiveCamera.position.copy(parsed.position);
+      this.perspectiveCamera.fov = fovDeg;
+      this.perspectiveCamera.updateProjectionMatrix();
+      this.perspectiveCamera.quaternion.copy(parsed.quaternion);
+    }
+  }
+
+  private startCameraAnim(
+    endPos: THREE.Vector3,
+    endTarget: THREE.Vector3,
+    endFov: number,
+    durationMs: number,
+  ): void {
+    const currentTarget = new THREE.Vector3();
+    if (this.orbitControls && this.orbitControls.enabled) {
+      currentTarget.copy(this.orbitControls.target);
+    } else {
+      const dir = new THREE.Vector3(0, 0, -1).applyQuaternion(this.perspectiveCamera.quaternion);
+      currentTarget.copy(this.perspectiveCamera.position).addScaledVector(dir, 2.5);
+    }
+    this.cameraAnim = {
+      startTime: performance.now(),
+      durationMs,
+      startPos: this.perspectiveCamera.position.clone(),
+      endPos: endPos.clone(),
+      startTarget: currentTarget,
+      endTarget: endTarget.clone(),
+      startFov: this.perspectiveCamera.fov,
+      endFov,
+    };
+  }
+
+  public teleportTo(x: number, z: number): void {
+    const polygon = this.measurements?.floor_polygon_xz ?? [];
+    const clamped =
+      polygon.length >= 3 ? clampPointInsidePolygonXZ(x, z, polygon, FPV_WALL_MARGIN_M) : ([x, z] as Vec2);
+    if (this.cameraMode !== 'fpv') {
+      this.cameraMode = 'fpv';
+      this.updateControlsMode();
+      this.updateCeilingVisibility();
+    }
+    this.fpvTargetPos.set(clamped[0], EYE_HEIGHT_M, clamped[1]);
+    const forward = this.getFpvForward();
+    const target = this.fpvTargetPos.clone().addScaledVector(forward, 2.5);
+    this.startCameraAnim(this.fpvTargetPos, target, 64, 340);
+  }
+
+  public stepMove(forwardAmount: number, rightAmount: number): void {
+    if (this.cameraMode !== 'fpv') {
+      this.setCameraMode('fpv');
+    }
+    this.moveFpvRelative(forwardAmount, rightAmount);
+  }
+
+  private moveFpvRelative(forwardAmount: number, rightAmount: number): void {
+    const forward = new THREE.Vector3(-Math.sin(this.fpvTargetYaw), 0, -Math.cos(this.fpvTargetYaw));
+    const right = new THREE.Vector3(Math.cos(this.fpvTargetYaw), 0, -Math.sin(this.fpvTargetYaw));
+    const nextX = this.fpvTargetPos.x + forward.x * forwardAmount + right.x * rightAmount;
+    const nextZ = this.fpvTargetPos.z + forward.z * forwardAmount + right.z * rightAmount;
+    const polygon = this.measurements?.floor_polygon_xz ?? [];
+    const clamped =
+      polygon.length >= 3
+        ? clampPointInsidePolygonXZ(nextX, nextZ, polygon, FPV_WALL_MARGIN_M)
+        : ([nextX, nextZ] as Vec2);
+    this.fpvTargetPos.x = clamped[0];
+    this.fpvTargetPos.z = clamped[1];
+  }
+
+  private getFpvForward(): THREE.Vector3 {
+    const cosPitch = Math.cos(this.fpvPitch);
+    return new THREE.Vector3(
+      -Math.sin(this.fpvYaw) * cosPitch,
+      Math.sin(this.fpvPitch),
+      -Math.cos(this.fpvYaw) * cosPitch,
+    ).normalize();
+  }
+
+  public selectEntity(nodeName: string | null, focus = false): void {
+    this.selectedEntity = nodeName;
+    this.clearHighlight();
+    if (!nodeName) return;
+    const node = this.semanticNodes.get(nodeName);
+    if (!node) return;
+
+    this.highlightHelper = new THREE.BoxHelper(node, 0xe6a84c);
+    this.scene.add(this.highlightHelper);
+
+    if (focus) {
+      const box = new THREE.Box3().setFromObject(node);
+      if (!box.isEmpty()) {
+        const center = box.getCenter(new THREE.Vector3());
+        const size = box.getSize(new THREE.Vector3());
+        const maxDim = Math.max(size.x, size.y, size.z, 1.0);
+        const offsetDist = maxDim * 1.45 + 1.1;
+        const polygon = this.measurements?.floor_polygon_xz ?? [];
+
+        if (this.cameraMode === 'fpv') {
+          const dirToCenter = new THREE.Vector3(center.x - this.fpvPos.x, 0, center.z - this.fpvPos.z);
+          this.fpvTargetYaw = Math.atan2(-dirToCenter.x, -dirToCenter.z);
+          this.fpvTargetPitch = Math.max(-0.5, Math.min(0.4, Math.atan2(center.y - EYE_HEIGHT_M, Math.max(0.5, dirToCenter.length()))));
+        } else {
+          if (this.cameraMode === 'topdown' || this.cameraMode === 'photo') {
+            this.cameraMode = 'dollhouse';
+            this.updateControlsMode();
+          }
+          const camBounds = polygonBoundsXZ(polygon);
+          const dirX = center.x >= camBounds.centerX ? -0.75 : 0.75;
+          const dirZ = center.z >= camBounds.centerZ ? -0.75 : 0.75;
+          const endPos = new THREE.Vector3(
+            center.x + dirX * offsetDist,
+            Math.max(1.8, center.y + maxDim * 0.65),
+            center.z + dirZ * offsetDist,
+          );
+          this.startCameraAnim(endPos, center, 50, 380);
+        }
+      }
+    }
+  }
+
+  private clearHighlight(): void {
+    if (this.highlightHelper) {
+      this.scene.remove(this.highlightHelper);
+      this.highlightHelper.dispose();
+      this.highlightHelper = null;
+    }
+  }
+
+  private updateCeilingVisibility(): void {
+    let shouldHide = false;
+    if (this.cameraMode === 'topdown') {
+      shouldHide = true;
+    } else if (this.cameraMode === 'dollhouse') {
+      const ceilH = this.measurements?.summary.ceiling_height_m ?? 2.8;
+      const lookingFromAbove = this.perspectiveCamera.position.y > ceilH * 0.85;
+      shouldHide = this.ceilingCutaway || lookingFromAbove;
+    } else if (this.cameraMode === 'fpv' || this.cameraMode === 'photo') {
+      shouldHide = false;
+    }
+
+    this.ceilingHidden = shouldHide;
+    this.ceilingNodes.forEach((node) => {
+      node.visible = !shouldHide;
+    });
+  }
+
+  private raycastRoom(clientX: number, clientY: number): THREE.Intersection | null {
+    if (!this.renderer || this.roomMeshes.length === 0) return null;
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    this.pointerNdc.x = ((clientX - rect.left) / Math.max(1, rect.width)) * 2 - 1;
+    this.pointerNdc.y = -((clientY - rect.top) / Math.max(1, rect.height)) * 2 + 1;
+    this.raycaster.setFromCamera(this.pointerNdc, this.activeCamera);
+
+    const targets = this.roomMeshes.filter((m) => {
+      let node: THREE.Object3D | null = m;
+      while (node) {
+        if (!node.visible) return false;
+        node = node.parent;
+      }
+      return true;
+    });
+    const hits = this.raycaster.intersectObjects(targets, false);
+    return hits[0] ?? null;
+  }
+
+  private updateHoverMeasure(clientX: number, clientY: number): void {
+    if (!this.measureActive) {
+      this.reticleGroup.visible = false;
+      return;
+    }
+    const hit = this.raycastRoom(clientX, clientY);
+    if (!hit) {
+      this.reticleGroup.visible = false;
+      this.hoverPoint = null;
+      return;
+    }
+    const raw: Vec3 = [hit.point.x, hit.point.y, hit.point.z];
+    if (this.snapToCorners) {
+      const snap = snapPointToCandidates(raw, this.snapCandidates, 0.18);
+      this.hoverPoint = snap.snappedPoint;
+      this.hoverSnapped = snap.snapped;
+      this.hoverSnapLabel = snap.targetId;
+    } else {
+      this.hoverPoint = raw;
+      this.hoverSnapped = false;
+      this.hoverSnapLabel = null;
+    }
+
+    this.reticleGroup.position.set(...this.hoverPoint);
+    this.reticleGroup.lookAt(this.activeCamera.position);
+    const ring = this.reticleGroup.getObjectByName('reticle_ring') as THREE.Mesh | undefined;
+    if (ring && ring.material instanceof THREE.MeshBasicMaterial) {
+      ring.material.color.set(this.hoverSnapped ? '#e6a84c' : '#f5efe6');
+    }
+    this.reticleGroup.visible = true;
+
+    if (this.pendingPointA) {
+      this.rebuildMeasurementMeshes();
+    }
+  }
+
+  private handleCanvasClick(clientX: number, clientY: number): void {
+    const hit = this.raycastRoom(clientX, clientY);
+    if (this.measureActive) {
+      if (!hit) return;
+      const raw: Vec3 = [hit.point.x, hit.point.y, hit.point.z];
+      const snapped = this.snapToCorners
+        ? snapPointToCandidates(raw, this.snapCandidates, 0.18).snappedPoint
+        : raw;
+
+      if (!this.pendingPointA) {
+        this.pendingPointA = snapped;
+        this.callbacks.onPendingPointChange?.(snapped);
+        this.rebuildMeasurementMeshes();
+      } else {
+        const pointA = this.pendingPointA;
+        this.pendingPointA = null;
+        this.callbacks.onPendingPointChange?.(null);
+        this.callbacks.onMeasurePick?.(pointA, snapped);
+        this.rebuildMeasurementMeshes();
+      }
+      return;
+    }
+
+    if (!hit) {
+      this.selectEntity(null, false);
+      this.callbacks.onEntitySelect?.(null);
+      return;
+    }
+
+    const semanticName = String(hit.object.userData.semanticName || '');
+    if (this.cameraMode === 'fpv' && (semanticName === 'floor' || semanticName.startsWith('floor_'))) {
+      this.teleportTo(hit.point.x, hit.point.z);
+      return;
+    }
+
+    if (semanticName && semanticName !== 'room') {
+      this.selectEntity(semanticName, false);
+      this.callbacks.onEntitySelect?.(semanticName);
+    }
+  }
+
+  private projectPointToScreen(point: Vec3): { x: number; y: number; visible: boolean } {
+    if (!this.renderer) return { x: 0, y: 0, visible: false };
+    const w = this.container.clientWidth || 1;
+    const h = this.container.clientHeight || 1;
+    const v = new THREE.Vector3(point[0], point[1], point[2]).project(this.activeCamera);
+    const visible = v.z >= -1 && v.z <= 1 && v.x >= -1.05 && v.x <= 1.05 && v.y >= -1.05 && v.y <= 1.05;
+    return {
+      x: (v.x * 0.5 + 0.5) * w,
+      y: (-v.y * 0.5 + 0.5) * h,
+      visible,
+    };
+  }
+
+  private emitProjectedLabels(): void {
+    if (!this.callbacks.onProjectedLabelsChange) return;
+    const labels: ProjectedLabel[] = [];
+
+    if (this.showWallLabels && this.measurements && this.glbLoaded && this.cameraMode !== 'photo') {
+      this.measurements.walls.forEach((wall) => {
+        const mx = (wall.start_xz[0] + wall.end_xz[0]) * 0.5;
+        const mz = (wall.start_xz[1] + wall.end_xz[1]) * 0.5;
+        const my = this.cameraMode === 'topdown' ? 0.2 : Math.min(1.25, wall.height_m * 0.45);
+        const proj = this.projectPointToScreen([mx, my, mz]);
+        if (proj.visible) {
+          labels.push({
+            id: `lbl_${wall.wall_id}`,
+            text: formatLength(wall.length_m, this.unitSystem),
+            subtext: wall.wall_id.replace('_', ' ').toUpperCase(),
+            x: proj.x,
+            y: proj.y,
+            visible: true,
+            kind: 'wall',
+          });
+        }
+      });
+    }
+
+    this.annotations.forEach((ann) => {
+      const mid: Vec3 = [
+        (ann.snapped_point_a[0] + ann.snapped_point_b[0]) * 0.5,
+        (ann.snapped_point_a[1] + ann.snapped_point_b[1]) * 0.5 + 0.08,
+        (ann.snapped_point_a[2] + ann.snapped_point_b[2]) * 0.5,
+      ];
+      const proj = this.projectPointToScreen(mid);
+      if (proj.visible) {
+        labels.push({
+          id: `ann_${ann.annotation_id}`,
+          text: formatLength(ann.distance_m, this.unitSystem),
+          subtext: formatUncertainty(ann.accuracy_bound_cm, this.unitSystem),
+          x: proj.x,
+          y: proj.y,
+          visible: true,
+          kind: 'measurement',
+          snapped: ann.snapped_a || ann.snapped_b,
+        });
+      }
+    });
+
+    if (this.measureActive && this.hoverPoint) {
+      const proj = this.projectPointToScreen(this.hoverPoint);
+      if (proj.visible) {
+        if (this.pendingPointA) {
+          const d = Math.hypot(
+            this.hoverPoint[0] - this.pendingPointA[0],
+            this.hoverPoint[1] - this.pendingPointA[1],
+            this.hoverPoint[2] - this.pendingPointA[2],
+          );
+          labels.push({
+            id: 'lbl_pending',
+            text: formatLength(d, this.unitSystem),
+            subtext: this.hoverSnapped && this.hoverSnapLabel ? `Snap: ${this.hoverSnapLabel}` : 'Click Point B',
+            x: proj.x + 14,
+            y: proj.y - 18,
+            visible: true,
+            kind: 'pending',
+            snapped: this.hoverSnapped,
+          });
+        } else {
+          labels.push({
+            id: 'lbl_snap_hint',
+            text: this.hoverSnapped ? 'Corner Snap' : 'Pick Point A',
+            subtext: this.hoverSnapLabel ?? undefined,
+            x: proj.x + 14,
+            y: proj.y - 18,
+            visible: true,
+            kind: 'snap',
+            snapped: this.hoverSnapped,
+          });
+        }
+      }
+    }
+
+    this.callbacks.onProjectedLabelsChange(labels);
+  }
+
+  private onPointerDown = (e: PointerEvent): void => {
+    this.isPointerDown = true;
+    this.pointerLastPos = { x: e.clientX, y: e.clientY };
+    this.pointerMovedDist = 0;
+  };
+
+  private onPointerMove = (e: PointerEvent): void => {
+    this.updateHoverMeasure(e.clientX, e.clientY);
+    if (!this.isPointerDown) return;
+
+    const dx = e.clientX - this.pointerLastPos.x;
+    const dy = e.clientY - this.pointerLastPos.y;
+    this.pointerLastPos = { x: e.clientX, y: e.clientY };
+    this.pointerMovedDist += Math.hypot(dx, dy);
+
+    if (this.cameraMode === 'fpv') {
+      this.cameraAnim = null;
+      this.fpvTargetYaw -= dx * 0.0045;
+      this.fpvTargetPitch = Math.max(-1.38, Math.min(1.38, this.fpvTargetPitch - dy * 0.0042));
+    }
+  };
+
+  private onPointerUp = (e: PointerEvent): void => {
+    if (this.isPointerDown && this.pointerMovedDist < 6) {
+      this.handleCanvasClick(e.clientX, e.clientY);
+    }
+    this.isPointerDown = false;
+  };
+
+  private onKeyDown = (e: KeyboardEvent): void => {
+    const tag = (e.target as HTMLElement | null)?.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+    if (e.key === 'Escape' && this.measureActive && this.pendingPointA) {
+      this.cancelPendingMeasurement();
+      return;
+    }
+    this.pressedKeys.add(e.key.toLowerCase());
+  };
+
+  private onKeyUp = (e: KeyboardEvent): void => {
+    this.pressedKeys.delete(e.key.toLowerCase());
+  };
+
+  private bindEvents(): void {
+    const dom = this.renderer?.domElement;
+    if (dom) {
+      dom.addEventListener('pointerdown', this.onPointerDown);
+      window.addEventListener('pointermove', this.onPointerMove);
+      window.addEventListener('pointerup', this.onPointerUp);
+    }
+    window.addEventListener('keydown', this.onKeyDown);
+    window.addEventListener('keyup', this.onKeyUp);
+
+    this.resizeObserver = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        const w = Math.max(1, entry.contentRect.width);
+        const h = Math.max(1, entry.contentRect.height);
+        this.handleResize(w, h);
+      }
+    });
+    this.resizeObserver.observe(this.container);
+  }
+
+  private handleResize(width: number, height: number): void {
+    const aspect = width / height;
+    this.perspectiveCamera.aspect = aspect;
+    if (this.cameraMode === 'photo') {
+      const frame =
+        this.photoFrames.find((f) => f.frame_id === this.activePhotoFrameId) ?? this.photoFrames[0];
+      if (frame) {
+        this.perspectiveCamera.fov = computeMatchedVerticalFovDeg(frame.intrinsics, aspect);
+      }
+    }
+    this.perspectiveCamera.updateProjectionMatrix();
+
+    if (this.cameraMode === 'topdown') {
+      const bounds = polygonBoundsXZ(this.measurements?.floor_polygon_xz ?? []);
+      const span = Math.max(bounds.width, bounds.depth) * 1.28;
+      const aspect = width / height;
+      if (aspect >= 1) {
+        this.orthoCamera.top = span * 0.5;
+        this.orthoCamera.bottom = -span * 0.5;
+        this.orthoCamera.left = -span * 0.5 * aspect;
+        this.orthoCamera.right = span * 0.5 * aspect;
+      } else {
+        this.orthoCamera.left = -span * 0.5;
+        this.orthoCamera.right = span * 0.5;
+        this.orthoCamera.top = (span * 0.5) / aspect;
+        this.orthoCamera.bottom = (-span * 0.5) / aspect;
+      }
+      this.orthoCamera.updateProjectionMatrix();
+    }
+
+    if (this.renderer) {
+      this.renderer.setSize(width, height);
+    }
+  }
+
+  private animate = (): void => {
+    if (this.disposed) return;
+    this.rafId = requestAnimationFrame(this.animate);
+
+    const now = performance.now();
+    const dt = Math.min(0.08, (now - this.lastFrameTime) / 1000);
+    this.lastFrameTime = now;
+
+    if (this.cameraAnim) {
+      const tRaw = (now - this.cameraAnim.startTime) / Math.max(1, this.cameraAnim.durationMs);
+      const t = Math.min(1, Math.max(0, tRaw));
+      const eased = 1 - Math.pow(1 - t, 3);
+      this.perspectiveCamera.position.lerpVectors(this.cameraAnim.startPos, this.cameraAnim.endPos, eased);
+      const look = new THREE.Vector3().lerpVectors(this.cameraAnim.startTarget, this.cameraAnim.endTarget, eased);
+      this.perspectiveCamera.fov = THREE.MathUtils.lerp(this.cameraAnim.startFov, this.cameraAnim.endFov, eased);
+      this.perspectiveCamera.updateProjectionMatrix();
+      this.perspectiveCamera.lookAt(look);
+      if (this.orbitControls) {
+        this.orbitControls.target.copy(look);
+      }
+      if (t >= 1) {
+        this.fpvPos.copy(this.cameraAnim.endPos);
+        this.fpvTargetPos.copy(this.cameraAnim.endPos);
+        this.cameraAnim = null;
+      }
+    } else if (this.cameraMode === 'fpv') {
+      let moveForward = 0;
+      let moveRight = 0;
+      if (this.pressedKeys.has('w') || this.pressedKeys.has('arrowup')) moveForward += 1;
+      if (this.pressedKeys.has('s') || this.pressedKeys.has('arrowdown')) moveForward -= 1;
+      if (this.pressedKeys.has('d') || this.pressedKeys.has('arrowright')) moveRight += 1;
+      if (this.pressedKeys.has('a') || this.pressedKeys.has('arrowleft')) moveRight -= 1;
+
+      if (moveForward !== 0 || moveRight !== 0) {
+        const norm = Math.hypot(moveForward, moveRight);
+        this.moveFpvRelative((moveForward / norm) * FPV_MOVE_SPEED * dt, (moveRight / norm) * FPV_MOVE_SPEED * dt);
+      }
+
+      const damp = 1 - Math.exp(-12 * dt);
+      this.fpvPos.lerp(this.fpvTargetPos, damp);
+      this.fpvYaw = THREE.MathUtils.lerp(this.fpvYaw, this.fpvTargetYaw, damp);
+      this.fpvPitch = THREE.MathUtils.lerp(this.fpvPitch, this.fpvTargetPitch, damp);
+      this.perspectiveCamera.position.copy(this.fpvPos);
+      const lookTarget = this.fpvPos.clone().add(this.getFpvForward());
+      this.perspectiveCamera.lookAt(lookTarget);
+    } else if (this.cameraMode === 'dollhouse' && this.orbitControls) {
+      this.orbitControls.update();
+      this.updateCeilingVisibility();
+    }
+
+    if (this.renderer) {
+      this.renderer.render(this.scene, this.activeCamera);
+    }
+
+    if (now - this.lastLabelEmitTime > 32) {
+      this.lastLabelEmitTime = now;
+      this.emitProjectedLabels();
+    }
+  };
+
+  private notifyLoadState(): void {
+    this.callbacks.onLoadStateChange?.({
+      glbLoaded: this.glbLoaded,
+      plyLoaded: this.plyLoaded,
+      error: this.webglError,
+      meshCount: this.meshCount,
+      vertexCount: this.vertexCount,
+      triangleCount: this.triangleCount,
+    });
+  }
+
+  private getDebugState(): ViewerDebugState {
+    const camPos = this.activeCamera.position;
+    const target =
+      this.orbitControls && this.cameraMode === 'dollhouse'
+        ? this.orbitControls.target
+        : this.activeCamera.position
+            .clone()
+            .add(new THREE.Vector3(0, 0, -2).applyQuaternion(this.activeCamera.quaternion));
+    return {
+      cameraMode: this.cameraMode,
+      renderMode: this.renderMode,
+      lighting: this.lighting,
+      exposure: this.exposure,
+      ceilingCutaway: this.ceilingCutaway,
+      ceilingHidden: this.ceilingHidden,
+      showWallLabels: this.showWallLabels,
+      measureActive: this.measureActive,
+      snapToCorners: this.snapToCorners,
+      sessionId: this.sessionId,
+      cameraPosition: [
+        Number(camPos.x.toFixed(4)),
+        Number(camPos.y.toFixed(4)),
+        Number(camPos.z.toFixed(4)),
+      ],
+      cameraTarget: [
+        Number(target.x.toFixed(4)),
+        Number(target.y.toFixed(4)),
+        Number(target.z.toFixed(4)),
+      ],
+      cameraFovDeg:
+        this.activeCamera instanceof THREE.PerspectiveCamera
+          ? Number(this.activeCamera.fov.toFixed(2))
+          : 0,
+      loadedNodes: Array.from(this.semanticNodes.keys()),
+      meshCount: this.meshCount,
+      vertexCount: this.vertexCount,
+      triangleCount: this.triangleCount,
+      measurementCount: this.annotations.length,
+      selectedEntity: this.selectedEntity,
+      activePhotoFrameId: this.activePhotoFrameId,
+      glbLoaded: this.glbLoaded,
+      plyLoaded: this.plyLoaded,
+      webglError: this.webglError,
+    };
+  }
+
+  private exposeDebugHook(): void {
+    if (typeof window === 'undefined') return;
+    window.__ROOMTWIN_VIEWER__ = {
+      getState: () => this.getDebugState(),
+      setCamera: (position, target, fovDeg) => {
+        this.cameraAnim = null;
+        this.perspectiveCamera.position.set(position[0], position[1], position[2]);
+        if (fovDeg && Number.isFinite(fovDeg)) {
+          this.perspectiveCamera.fov = fovDeg;
+          this.perspectiveCamera.updateProjectionMatrix();
+        }
+        this.perspectiveCamera.lookAt(target[0], target[1], target[2]);
+        this.fpvPos.set(position[0], position[1], position[2]);
+        this.fpvTargetPos.set(position[0], position[1], position[2]);
+        const dir = new THREE.Vector3(
+          target[0] - position[0],
+          target[1] - position[1],
+          target[2] - position[2],
+        ).normalize();
+        this.fpvYaw = Math.atan2(-dir.x, -dir.z);
+        this.fpvTargetYaw = this.fpvYaw;
+        this.fpvPitch = Math.asin(Math.max(-1, Math.min(1, dir.y)));
+        this.fpvTargetPitch = this.fpvPitch;
+        if (this.orbitControls) {
+          this.orbitControls.target.set(target[0], target[1], target[2]);
+          this.orbitControls.update();
+        }
+        this.updateCeilingVisibility();
+      },
+      setCameraMode: (mode) => this.setCameraMode(mode),
+      setRenderMode: (mode) => this.setRenderMode(mode),
+      setLighting: (preset) => this.setLighting(preset),
+      setExposure: (exposure) => this.setExposure(exposure),
+      setCeilingCutaway: (enabled) => this.setCeilingCutaway(enabled),
+      teleportTo: (x, z) => this.teleportTo(x, z),
+      focusEntity: (nodeName) => this.selectEntity(nodeName, true),
+      setPhotoFrame: (frameId) => this.setPhotoFrame(frameId),
+      projectPoint: (point) => this.projectPointToScreen(point),
+    };
+  }
+
+  public dispose(): void {
+    this.disposed = true;
+    if (this.rafId !== null) {
+      cancelAnimationFrame(this.rafId);
+      this.rafId = null;
+    }
+    this.resizeObserver?.disconnect();
+    const dom = this.renderer?.domElement;
+    if (dom) {
+      dom.removeEventListener('pointerdown', this.onPointerDown);
+    }
+    window.removeEventListener('pointermove', this.onPointerMove);
+    window.removeEventListener('pointerup', this.onPointerUp);
+    window.removeEventListener('keydown', this.onKeyDown);
+    window.removeEventListener('keyup', this.onKeyUp);
+
+    this.clearHighlight();
+    this.clearGroup(this.stageGroup);
+    this.clearGroup(this.lightGroup);
+    this.clearGroup(this.roomGroup);
+    this.clearGroup(this.wireframeOverlayGroup);
+    this.clearGroup(this.pointCloudGroup);
+    this.clearGroup(this.measureGroup);
+    this.clearGroup(this.reticleGroup);
+
+    this.sharedClayMaterial.dispose();
+    this.sharedDepthMaterial.dispose();
+    this.sharedWireframeShellMaterial.dispose();
+    this.orbitControls?.dispose();
+    this.envRT?.dispose();
+    this.pmremGenerator?.dispose();
+
+    if (this.renderer) {
+      this.renderer.dispose();
+      this.renderer.domElement.remove();
+      this.renderer = null;
+    }
+
+    if (typeof window !== 'undefined' && window.__ROOMTWIN_VIEWER__) {
+      delete window.__ROOMTWIN_VIEWER__;
+    }
+  }
+}
