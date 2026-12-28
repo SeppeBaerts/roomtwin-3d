@@ -87,6 +87,7 @@ class FurniturePartMesh:
     color_rgb: tuple[int, int, int]
     roughness: float = 0.72
     metallic: float = 0.04
+    material_kind: str = "generic"
 
 
 @dataclass

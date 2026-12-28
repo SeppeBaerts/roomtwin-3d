@@ -298,3 +298,89 @@ def test_review_fixes_manifest_file_errors_cleanup_and_rescale(datasets_root: Pa
         assert cal_rgb.status_code == 200
         assert cal_rgb.json()["measurements"]["annotations"][0]["accuracy_bound_cm"] == 6.5
 
+
+def test_loop1_api_hardening_nan_corrupt_404_and_unposed_depth(
+    datasets_root: Path,
+    tmp_path: Path,
+) -> None:
+    app = create_app(
+        sessions_root=tmp_path / "sessions_hardening",
+        datasets_root=datasets_root,
+        auto_generate_datasets=False,
+    )
+    with TestClient(app) as client:
+        # 1. Starlette 404 (encoded path traversal / unknown route) returns locked error envelope
+        r_404 = client.get("/api/datasets/modern_living_room/frames/..%2Fmanifest")
+        assert r_404.status_code in (400, 404)
+        body_404 = r_404.json()
+        assert "error" in body_404
+        assert body_404["error"]["code"] in ("NOT_FOUND", "INVALID_FRAME_ID", "FRAME_NOT_FOUND")
+
+        r_unknown = client.get("/api/nonexistent-endpoint-xyz")
+        assert r_unknown.status_code == 404
+        assert r_unknown.json()["error"]["code"] == "NOT_FOUND"
+
+        # 2. Corrupt image uploads return HTTP 400 and leave ZERO zombie sessions
+        before_count = len(client.get("/api/sessions").json()["sessions"])
+        corrupt_files = [
+            ("frames", ("bad_0.jpg", b"\x01\x02\x03" * 20, "image/jpeg")),
+            ("frames", ("bad_1.jpg", b"not-a-real-jpeg-image-payload-bytes!", "image/jpeg")),
+            ("frames", ("bad_2.jpg", b"corrupt-bytes-0123456789abcdefghijk", "image/jpeg")),
+        ]
+        r_corrupt = client.post("/api/sessions", files=corrupt_files)
+        assert r_corrupt.status_code == 400
+        assert r_corrupt.json()["error"]["code"] == "INVALID_IMAGE"
+        after_count = len(client.get("/api/sessions").json()["sessions"])
+        assert after_count == before_count, "Corrupt upload must not create zombie sessions"
+
+        # 3. Non-finite JSON (NaN, Infinity, -Infinity) on /measure and /calibrate-scale returns 422, never 500
+        r_ds = client.post("/api/sessions/from-dataset/modern_living_room", json={"mode": "lidar_rgbd"})
+        assert r_ds.status_code == 202
+        done = _wait_for_session(client, r_ds.json()["session_id"])
+        sid = done["session_id"]
+
+        for raw_payload in (
+            '{"point_a": [NaN, 0, 0], "point_b": [1, 0, 0]}',
+            '{"point_a": [Infinity, 0, 0], "point_b": [1, 0, 0]}',
+            '{"point_a": [0, -Infinity, 0], "point_b": [1, 0, 0]}',
+        ):
+            r_nan_m = client.post(
+                f"/api/sessions/{sid}/measure",
+                content=raw_payload,
+                headers={"Content-Type": "application/json"},
+            )
+            assert r_nan_m.status_code == 422, f"Expected 422 for {raw_payload}, got {r_nan_m.status_code}: {r_nan_m.text}"
+            assert r_nan_m.json()["error"]["code"] == "VALIDATION_ERROR"
+
+        for raw_payload in (
+            '{"wall_id": "wall_0", "known_distance_m": NaN}',
+            '{"wall_id": "wall_0", "known_distance_m": Infinity}',
+        ):
+            r_nan_c = client.post(
+                f"/api/sessions/{sid}/calibrate-scale",
+                content=raw_payload,
+                headers={"Content-Type": "application/json"},
+            )
+            assert r_nan_c.status_code == 422, f"Expected 422 for {raw_payload}, got {r_nan_c.status_code}: {r_nan_c.text}"
+            assert r_nan_c.json()["error"]["code"] == "VALIDATION_ERROR"
+
+        # 4. Unposed depth upload (RGB + depth PNGs without manifest) emits warning & sets scale_calibrated=False
+        ds_dir = datasets_root / "modern_living_room"
+        unposed_files = []
+        for idx in range(3):
+            unposed_files.append(
+                ("frames", (f"frame_{idx:03d}.jpg", (ds_dir / f"frame_{idx:03d}.jpg").read_bytes(), "image/jpeg"))
+            )
+            unposed_files.append(
+                ("depth_maps", (f"frame_{idx:03d}_depth.png", (ds_dir / f"frame_{idx:03d}_depth.png").read_bytes(), "image/png"))
+            )
+        r_unp = client.post("/api/sessions", files=unposed_files)
+        assert r_unp.status_code == 202
+        done_unp = _wait_for_session(client, r_unp.json()["session_id"])
+        assert done_unp["status"] == "completed"
+        assert done_unp["scale_calibrated"] is False
+        assert any("pose" in w.lower() for w in done_unp.get("warnings", [])), (
+            f"Expected explicit unposed-depth warning, got {done_unp.get('warnings')}"
+        )
+
+

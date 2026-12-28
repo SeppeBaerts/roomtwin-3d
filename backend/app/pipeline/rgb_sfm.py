@@ -518,19 +518,24 @@ def reconstruct_rgb_only(
         pts_gl = pts_cv.copy()
         pts_gl[:, 1] *= -1.0
         pts_gl[:, 2] *= -1.0
-        # Clip extreme outlier points
+        # Robust per-axis MAD + radial percentile outlier rejection
         med = np.median(pts_gl, axis=0)
+        mad = np.median(np.abs(pts_gl - med), axis=0)
+        sigma = np.maximum(mad * 1.4826, 0.15)
+        keep_mad = np.all(np.abs(pts_gl - med) <= 3.2 * sigma[None, :], axis=1)
         dists = np.linalg.norm(pts_gl - med, axis=1)
-        keep_d = dists <= max(np.percentile(dists, 94) * 1.25, 2.5)
-        pts_gl = pts_gl[keep_d]
-        cols_sparse = cols_sparse[keep_d]
+        p90 = float(np.percentile(dists, 90)) if dists.size > 0 else 2.5
+        keep_d = keep_mad & (dists <= max(p90 * 1.35, 1.8))
+        if np.count_nonzero(keep_d) >= 24:
+            pts_gl = pts_gl[keep_d]
+            cols_sparse = cols_sparse[keep_d]
     else:
         pts_gl = np.zeros((0, 3), dtype=np.float64)
         cols_sparse = np.zeros((0, 3), dtype=np.uint8)
 
     poses_gl_c2w, pts_gl = _align_world_up_and_center(poses_gl_c2w, pts_gl)
 
-    # Compute initial metric scale factor
+    # Compute initial metric scale factor from robust [5%, 95%] vertical & horizontal extents
     scale_calibrated = False
     target_height = float(scale_reference_m) if scale_reference_m is not None else _DEFAULT_CEILING_PRIOR_M
     if scale_reference_m is not None:
@@ -542,23 +547,48 @@ def reconstruct_rgb_only(
         )
 
     if pts_gl.shape[0] >= 40:
-        y_lo = float(np.percentile(pts_gl[:, 1], 3))
-        y_hi = float(np.percentile(pts_gl[:, 1], 97))
+        y_lo = float(np.percentile(pts_gl[:, 1], 5))
+        y_hi = float(np.percentile(pts_gl[:, 1], 95))
+        x_lo, x_hi = float(np.percentile(pts_gl[:, 0], 5)), float(np.percentile(pts_gl[:, 0], 95))
+        z_lo, z_hi = float(np.percentile(pts_gl[:, 2], 5)), float(np.percentile(pts_gl[:, 2], 95))
         span_y = max(y_hi - y_lo, 0.25)
-        # Guard against degenerate near-planar vertical spread
-        if span_y < 0.35:
+        span_xz_max = max(x_hi - x_lo, z_hi - z_lo, 0.40)
+
+        # Sparse indoor features typically occupy ~76% of floor-to-ceiling height (blank ceilings/corners).
+        # Also guard against flat vertical spreads by clamping horizontal-to-vertical aspect ratio.
+        est_room_h = max(span_y / 0.76, span_xz_max / 2.15)
+        if est_room_h < 0.35:
             scale_factor = 1.0
         else:
-            scale_factor = float(np.clip(target_height / span_y, 0.15, 12.0))
+            scale_factor = float(np.clip(target_height / est_room_h, 0.12, 8.0))
+
         pts_gl = pts_gl * scale_factor
-        y_shift = float(np.percentile(pts_gl[:, 1], 2))
+        y_shift = float(np.percentile(pts_gl[:, 1], 4)) - 0.12
         pts_gl[:, 1] -= y_shift
         for p in poses_gl_c2w:
             p[0:3, 3] *= scale_factor
             p[1, 3] -= y_shift
+
+        # Keep estimated camera centers within plausible room interior bounds (never above ceiling)
+        px0, px1 = float(np.percentile(pts_gl[:, 0], 8)), float(np.percentile(pts_gl[:, 0], 92))
+        pz0, pz1 = float(np.percentile(pts_gl[:, 2], 8)), float(np.percentile(pts_gl[:, 2], 92))
+        for p in poses_gl_c2w:
+            p[0, 3] = float(np.clip(p[0, 3], px0, px1))
+            p[1, 3] = float(np.clip(p[1, 3], 0.90, max(1.15, target_height - 0.45)))
+            p[2, 3] = float(np.clip(p[2, 3], pz0, pz1))
     else:
         scale_factor = 1.0
         warnings.append("Limited sparse triangulation overlap; using architectural depth prior to densify views.")
+
+    # Compute sensible per-frame max depth bound from scaled sparse cloud
+    if pts_gl.shape[0] >= 40:
+        sp_xz = max(
+            float(np.percentile(pts_gl[:, 0], 95) - np.percentile(pts_gl[:, 0], 5)),
+            float(np.percentile(pts_gl[:, 2], 95) - np.percentile(pts_gl[:, 2], 5)),
+        )
+        max_dense_depth = float(np.clip(sp_xz * 1.10, 3.2, 5.4))
+    else:
+        max_dense_depth = 4.2
 
     # Assign estimated poses & generate dense per-frame depth maps from sparse landmarks
     dense_pts: list[np.ndarray] = []
@@ -571,11 +601,21 @@ def reconstruct_rgb_only(
         if uv_list:
             uv_arr = np.concatenate(uv_list, axis=0)
             d_arr = np.concatenate(d_list, axis=0) * scale_factor
+            # Filter outlier sparse depths for this frame via MAD
+            if d_arr.size >= 8:
+                d_med = float(np.median(d_arr))
+                d_mad = max(float(np.median(np.abs(d_arr - d_med))) * 1.4826, 0.35)
+                ok_d = (d_arr >= 0.35) & (d_arr <= min(max_dense_depth, d_med + 2.8 * d_mad))
+                if np.count_nonzero(ok_d) >= 6:
+                    uv_arr = uv_arr[ok_d]
+                    d_arr = d_arr[ok_d]
         else:
             uv_arr = np.zeros((0, 2), dtype=np.float64)
             d_arr = np.zeros(0, dtype=np.float64)
 
-        dense_d = _densify_frame_depth_from_sparse(f.rgb, uv_arr, d_arr)
+        dense_d = _densify_frame_depth_from_sparse(
+            f.rgb, uv_arr, d_arr, min_depth=0.35, max_depth=max_dense_depth
+        )
         f.depth_m = dense_d
         f.confidence = np.full(dense_d.shape, 165 if uv_arr.shape[0] >= 12 else 120, dtype=np.uint8)
 
@@ -614,7 +654,31 @@ def reconstruct_rgb_only(
     all_n = np.concatenate(dense_nrm, axis=0)
     all_c = np.concatenate(dense_col, axis=0)
     fused = voxel_fuse_point_cloud(all_p, all_n, all_c, voxel_size_m=0.05)
-    cleaned = remove_statistical_outliers(fused, nb_neighbors=10, std_ratio=2.8)
+    cleaned = remove_statistical_outliers(fused, nb_neighbors=10, std_ratio=2.4)
+
+    # Uniform post-densification scale refinement so vertical height and horizontal proportions stay accurate
+    if cleaned.points.shape[0] >= 80:
+        cp = cleaned.points.astype(np.float64)
+        y05, y95 = float(np.percentile(cp[:, 1], 4)), float(np.percentile(cp[:, 1], 96))
+        x05, x95 = float(np.percentile(cp[:, 0], 4)), float(np.percentile(cp[:, 0], 96))
+        z05, z95 = float(np.percentile(cp[:, 2], 4)), float(np.percentile(cp[:, 2], 96))
+        ey = max(y95 - y05, 0.5)
+        exz = max(x95 - x05, z95 - z05, 0.8)
+        # Keep uniform isotropic scaling anchored to vertical height while preventing >2.25x pancake inflation
+        eff_y = max(ey, exz / 2.15)
+        corr = float(np.clip(target_height / eff_y, 0.35, 2.2))
+        if abs(corr - 1.0) > 0.04:
+            cp = cp * corr
+            y_floor_shift = float(np.percentile(cp[:, 1], 3))
+            cp[:, 1] -= y_floor_shift
+            cleaned.points = cp.astype(np.float32)
+            for f in frames:
+                f.pose_c2w[0:3, 3] = f.pose_c2w[0:3, 3] * corr
+                f.pose_c2w[1, 3] -= y_floor_shift
+                if f.depth_m is not None:
+                    f.depth_m = (f.depth_m * corr).astype(np.float32)
+            scale_factor *= corr
+
     return cleaned, scale_calibrated, round(float(scale_factor), 5), warnings
 
 

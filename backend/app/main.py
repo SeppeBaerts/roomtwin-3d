@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import math
 import mimetypes
@@ -13,13 +14,15 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, AsyncIterator
 
-from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import FastAPI, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from jsonschema import ValidationError
+from PIL import Image, UnidentifiedImageError
 from starlette.datastructures import UploadFile as StarletteUploadFile
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.config import (
     ALLOWED_IMAGE_CONTENT_TYPES,
@@ -71,10 +74,23 @@ _ARTIFACT_MIME_TYPES: dict[str, str] = {
 }
 
 
+def _sanitize_json_value(value: Any) -> Any:
+    """Recursively convert non-finite floats and non-JSON objects into JSON-safe values."""
+    if isinstance(value, float):
+        return str(value) if not math.isfinite(value) else value
+    if isinstance(value, dict):
+        return {str(k): _sanitize_json_value(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_json_value(v) for v in value]
+    if isinstance(value, (str, int, bool)) or value is None:
+        return value
+    return str(value)
+
+
 def _error_response(status_code: int, code: str, message: str, details: dict[str, Any] | None = None) -> JSONResponse:
     return JSONResponse(
         status_code=status_code,
-        content={"error": {"code": code, "message": message, "details": details or {}}},
+        content={"error": {"code": code, "message": message, "details": _sanitize_json_value(details or {})}},
     )
 
 
@@ -85,6 +101,31 @@ class AppError(Exception):
         self.code = code
         self.message = message
         self.details = details or {}
+
+
+def _verify_uploaded_image_bytes(data: bytes, filename: str, *, is_depth: bool = False) -> None:
+    """Decode and verify image bytes before creating a session so corrupt uploads never leave zombie sessions."""
+    kind = "Depth map" if is_depth else "Frame"
+    try:
+        with Image.open(io.BytesIO(data)) as img:
+            img.verify()
+        with Image.open(io.BytesIO(data)) as img:
+            w, h = img.size
+            if w < 16 or h < 16:
+                raise AppError(
+                    400,
+                    "INVALID_IMAGE",
+                    f"{kind} '{filename}' has invalid dimensions ({w}x{h}); minimum is 16x16.",
+                )
+            img.load()
+    except AppError:
+        raise
+    except (UnidentifiedImageError, OSError, ValueError, SyntaxError) as exc:
+        raise AppError(
+            400,
+            "INVALID_IMAGE",
+            f"{kind} '{filename}' is not a valid readable image.",
+        ) from exc
 
 
 def create_app(
@@ -124,14 +165,22 @@ def create_app(
     async def _handle_app_error(_req: Request, exc: AppError) -> JSONResponse:
         return _error_response(exc.status_code, exc.code, exc.message, exc.details)
 
-    @app.exception_handler(HTTPException)
-    async def _handle_http_exc(_req: Request, exc: HTTPException) -> JSONResponse:
-        code = "NOT_FOUND" if exc.status_code == 404 else "BAD_REQUEST" if exc.status_code == 400 else "HTTP_ERROR"
+    @app.exception_handler(StarletteHTTPException)
+    async def _handle_http_exc(_req: Request, exc: StarletteHTTPException) -> JSONResponse:
+        code = (
+            "NOT_FOUND"
+            if exc.status_code == 404
+            else "METHOD_NOT_ALLOWED"
+            if exc.status_code == 405
+            else "BAD_REQUEST"
+            if exc.status_code == 400
+            else "HTTP_ERROR"
+        )
         return _error_response(exc.status_code, code, str(exc.detail))
 
     @app.exception_handler(RequestValidationError)
     async def _handle_validation_error(_req: Request, exc: RequestValidationError) -> JSONResponse:
-        safe_errors = json.loads(json.dumps(exc.errors(), default=str))
+        safe_errors = _sanitize_json_value(exc.errors())
         return _error_response(
             422,
             "VALIDATION_ERROR",
@@ -361,6 +410,7 @@ def create_app(
                 raise AppError(413, "FILE_TOO_LARGE", f"Frame '{orig_name}' exceeds 20 MB limit.")
             if len(data) < 32:
                 raise AppError(400, "EMPTY_UPLOAD", f"Frame '{orig_name}' is empty or invalid.")
+            _verify_uploaded_image_bytes(data, orig_name, is_depth=False)
 
             safe_stem = re.sub(r"[^a-zA-Z0-9_-]", "_", Path(orig_name).stem)[:56] or f"frame_{idx:03d}"
             if parsed_manifest is not None and _SAFE_FILENAME_RE.match(orig_name):
@@ -388,17 +438,22 @@ def create_app(
                 raise AppError(413, "FILE_TOO_LARGE", f"Depth map '{orig_d}' exceeds 20 MB limit.")
             if len(data) < 16:
                 raise AppError(400, "EMPTY_UPLOAD", f"Depth map '{orig_d}' is empty or invalid.")
+            _verify_uploaded_image_bytes(data, orig_d, is_depth=True)
             if not _SAFE_FILENAME_RE.match(orig_d):
                 orig_d = f"frame_{idx:03d}_depth.png"
             staged_aux.append((orig_d, data))
 
+        has_manifest_poses = bool(
+            parsed_manifest is not None
+            and any(f.get("pose_c2w_4x4") for f in parsed_manifest.get("frames", []))
+        )
         display_name = (name_str or (parsed_manifest or {}).get("session_name") or "Uploaded Room Capture").strip()[:120]
         rec = store.create(
             name=display_name or "Uploaded Room Capture",
             sensor_mode=eff_mode,
             frame_count=len(staged_rgb),
             dataset_id=None,
-            scale_calibrated=(eff_mode != "rgb_only" or scale_reference_m is not None),
+            scale_calibrated=((eff_mode != "rgb_only" and has_manifest_poses) or scale_reference_m is not None),
         )
         sid = rec["session_id"]
 

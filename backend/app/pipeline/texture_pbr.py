@@ -18,6 +18,7 @@ from typing import Sequence
 
 import cv2
 import numpy as np
+from scipy import ndimage
 
 from app.pipeline.types import (
     FurnitureGeometry,
@@ -35,7 +36,7 @@ def _inpaint_holes(
     fallback_color: tuple[int, int, int],
     is_floor: bool = False,
 ) -> np.ndarray:
-    """Fill unobserved texels cleanly without smearing furniture-edge shadow artifacts."""
+    """Fill unobserved texels cleanly using per-hole local boundary-ring median on floors."""
     if np.all(valid_mask):
         return rgb
     if not np.any(valid_mask):
@@ -46,35 +47,72 @@ def _inpaint_holes(
         return out
 
     if is_floor:
-        # Compute clean base fill from visible floor texels (exclude rug/dark outliers via median)
+        h, w = valid_mask.shape
         valid_px = rgb[valid_mask].astype(np.float32)
-        lum = 0.299 * valid_px[:, 0] + 0.587 * valid_px[:, 1] + 0.114 * valid_px[:, 2]
-        # Prefer mid-bright hardwood/tile pixels over dark contact shadows or bright white rug glare
-        p20, p82 = float(np.percentile(lum, 20)), float(np.percentile(lum, 82))
-        mid = valid_px[(lum >= p20) & (lum <= p82)]
-        base_tone = np.median(mid if mid.size > 0 else valid_px, axis=0)
+        lum_all = 0.299 * valid_px[:, 0] + 0.587 * valid_px[:, 1] + 0.114 * valid_px[:, 2]
+        p20, p82 = float(np.percentile(lum_all, 20)), float(np.percentile(lum_all, 82))
+        mid = valid_px[(lum_all >= p20) & (lum_all <= p82)]
+        global_tone = np.median(mid if mid.size > 0 else valid_px, axis=0).astype(np.float32)
 
-        # Tiny gaps (< 5 px from valid floor) get crisp Telea inpaint; large occluded furniture
-        # footprints smoothly fade to the clean floor base tone so furniture shadows don't smear!
-        hole_mask = (~valid_mask).astype(np.uint8)
+        hole_bool = ~valid_mask
+        labeled, n_holes = ndimage.label(hole_bool)
+        slices = ndimage.find_objects(labeled)
+        local_tone_map = np.broadcast_to(global_tone[None, None, :], (h, w, 3)).copy()
+        ring_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (17, 17))
+        pad = 14
+
+        for cid in range(1, n_holes + 1):
+            sl = slices[cid - 1]
+            if sl is None:
+                continue
+            y0 = max(0, sl[0].start - pad)
+            y1 = min(h, sl[0].stop + pad)
+            x0 = max(0, sl[1].start - pad)
+            x1 = min(w, sl[1].stop + pad)
+            sub_hole = (labeled[y0:y1, x0:x1] == cid).astype(np.uint8)
+            sub_valid = valid_mask[y0:y1, x0:x1]
+            dilated = cv2.dilate(sub_hole, ring_kernel, iterations=1) > 0
+            ring = dilated & sub_valid
+            if np.count_nonzero(ring) >= 8:
+                ring_px = rgb[y0:y1, x0:x1][ring].astype(np.float32)
+                ring_lum = 0.299 * ring_px[:, 0] + 0.587 * ring_px[:, 1] + 0.114 * ring_px[:, 2]
+                # Exclude darkest 25% of rim pixels so furniture contact shadows don't darken the fill
+                lum_cut = float(np.percentile(ring_lum, 25))
+                bright_ring = ring_px[ring_lum >= lum_cut]
+                hole_tone = np.median(bright_ring if bright_ring.size > 0 else ring_px, axis=0).astype(np.float32)
+            else:
+                hole_tone = global_tone
+            local_tone_map[y0:y1, x0:x1][sub_hole > 0] = hole_tone
+
+        hole_mask = hole_bool.astype(np.uint8)
         dist = cv2.distanceTransform(hole_mask, cv2.DIST_L2, 3)
         filled = rgb.copy().astype(np.float32)
-        filled[~valid_mask] = base_tone
-        # Smooth tiny boundary seam (distance <= 4 px)
-        tiny_seam = hole_mask.astype(np.uint8) * (dist <= 4.0).astype(np.uint8) * 255
+        filled[hole_bool] = local_tone_map[hole_bool]
+
+        # Smooth tiny boundary seam (distance <= 4 px) with Telea inpainting
+        tiny_seam = (hole_mask * (dist <= 4.0).astype(np.uint8)) * 255
         if np.any(tiny_seam):
             bgr = cv2.cvtColor(np.clip(filled, 0, 255).astype(np.uint8), cv2.COLOR_RGB2BGR)
-            inpainted = cv2.cvtColor(cv2.inpaint(bgr, tiny_seam, inpaintRadius=3, flags=cv2.INPAINT_TELEA), cv2.COLOR_BGR2RGB)
+            inpainted = cv2.cvtColor(
+                cv2.inpaint(bgr, tiny_seam, inpaintRadius=3, flags=cv2.INPAINT_TELEA), cv2.COLOR_BGR2RGB
+            )
             filled = inpainted.astype(np.float32)
-        # Softly blend large hole interior back toward clean floor base tone + subtle grain
-        alpha = np.clip((dist - 2.0) / 14.0, 0.0, 1.0)[..., None]
-        filled = np.where((~valid_mask)[..., None], filled * (1.0 - alpha) + base_tone[None, None, :] * alpha, filled)
+
+        # Softly blend interior of each hole toward its own local boundary-ring tone
+        alpha = np.clip((dist - 2.0) / 10.0, 0.0, 1.0)[..., None]
+        filled = np.where(hole_bool[..., None], filled * (1.0 - alpha) + local_tone_map * alpha, filled)
         return np.clip(np.rint(filled), 0, 255).astype(np.uint8)
 
     hole_mask = (~valid_mask).astype(np.uint8) * 255
     bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
     inpainted = cv2.inpaint(bgr, hole_mask, inpaintRadius=5, flags=cv2.INPAINT_TELEA)
     return cv2.cvtColor(inpainted, cv2.COLOR_BGR2RGB)
+
+
+def _apply_gentle_unsharp(rgb: np.ndarray, amount: float = 0.16) -> np.ndarray:
+    """Apply a subtle unsharp mask so baked wood planks, tile grout, and wall art stay crisp."""
+    blurred = cv2.GaussianBlur(rgb, (0, 0), sigmaX=1.0)
+    return cv2.addWeighted(rgb, 1.0 + amount, blurred, -amount, 0)
 
 
 def _project_and_bake_grid(
@@ -85,8 +123,10 @@ def _project_and_bake_grid(
     fallback_rgb: tuple[int, int, int],
     is_floor: bool = False,
     depth_tol_m: float = 0.16,
+    is_rgbd: bool = True,
+    apply_sharpen: bool = True,
 ) -> tuple[np.ndarray, float]:
-    """Project (H*W, 3) world texels into all cameras and blend best visible views."""
+    """Project (H*W, 3) world texels into all cameras using bilinear sampling and blend best visible views."""
     h, w = shape_hw
     n_pts = pts_world.shape[0]
     nrm = np.asarray(normal_world, dtype=np.float32)
@@ -96,55 +136,90 @@ def _project_and_bake_grid(
     best_w = np.zeros(n_pts, dtype=np.float32)
     best_rgb = np.zeros((n_pts, 3), dtype=np.float32)
 
+    pts_ref = pts_world[0]
     for frame in frames:
         rot = frame.pose_c2w[0:3, 0:3].astype(np.float32)
         trn = frame.pose_c2w[0:3, 3].astype(np.float32)
 
+        # Fast plane-side reject: all points lie on one plane, so if camera is behind plane skip entire frame
+        if float(np.dot(trn - pts_ref, nrm)) <= 0.05:
+            continue
+
         diff = pts_world - trn[None, :]
-        dist = np.linalg.norm(diff, axis=1)
-        view_dir = -diff / np.maximum(dist[:, None], 1e-4)
-        cos_ang = np.sum(view_dir * nrm[None, :], axis=1)
-        # Require camera facing the front side of the surface
-        min_cos = 0.08 if is_floor else 0.14
-        facing = cos_ang > min_cos
+        pcam = diff @ rot  # R_wc = R_c2w.T -> diff @ R_c2w
+        z_depth = -pcam[:, 2]
+        in_z = (z_depth > 0.15) & (z_depth < 11.0)
+        if not np.any(in_z):
+            continue
+
+        z_idx = np.flatnonzero(in_z)
+        pcam_z = pcam[z_idx]
+        zd_z = z_depth[z_idx]
+        fx, fy, cx, cy = frame.intrinsics.fx, frame.intrinsics.fy, frame.intrinsics.cx, frame.intrinsics.cy
+        px_z = fx * (pcam_z[:, 0] / zd_z) + cx
+        py_z = -fy * (pcam_z[:, 1] / zd_z) + cy
+
+        fh, fw = frame.rgb.shape[:2]
+        in_img = (px_z >= 1.0) & (px_z <= fw - 2.0) & (py_z >= 1.0) & (py_z <= fh - 2.0)
+        if not np.any(in_img):
+            continue
+
+        idx = z_idx[in_img]
+        px_sel = px_z[in_img]
+        py_sel = py_z[in_img]
+        zd_sel = zd_z[in_img]
+
+        diff_sel = diff[idx]
+        dist_sel = np.linalg.norm(diff_sel, axis=1)
+        cos_sel = -np.sum(diff_sel * nrm[None, :], axis=1) / np.maximum(dist_sel, 1e-4)
+        if is_rgbd:
+            min_cos = 0.08 if is_floor else 0.14
+        else:
+            min_cos = 0.04 if is_floor else 0.07
+        facing = cos_sel > min_cos
         if not np.any(facing):
             continue
 
-        pcam = diff @ rot  # R_wc = R_c2w.T -> diff @ R_c2w
-        z_depth = -pcam[:, 2]
-        fx, fy, cx, cy = frame.intrinsics.fx, frame.intrinsics.fy, frame.intrinsics.cx, frame.intrinsics.cy
-        px = fx * (pcam[:, 0] / np.maximum(z_depth, 1e-4)) + cx
-        py = -fy * (pcam[:, 1] / np.maximum(z_depth, 1e-4)) + cy
+        idx = idx[facing]
+        px_sel = px_sel[facing]
+        py_sel = py_sel[facing]
+        zd_sel = zd_sel[facing]
+        dist_sel = dist_sel[facing]
+        cos_sel = cos_sel[facing]
 
-        fh, fw = frame.rgb.shape[:2]
-        inside = (
-            facing
-            & (z_depth > 0.15)
-            & (z_depth < 9.0)
-            & (px >= 1.0)
-            & (px <= fw - 2.0)
-            & (py >= 1.0)
-            & (py <= fh - 2.0)
-        )
-        if not np.any(inside):
-            continue
-
-        idx = np.flatnonzero(inside)
-        ix = np.clip(np.rint(px[idx]).astype(np.int32), 0, fw - 1)
-        iy = np.clip(np.rint(py[idx]).astype(np.int32), 0, fh - 1)
-
-        # Visibility / occlusion consistency check against frame depth buffer
-        if frame.depth_m is not None and frame.depth_m.shape == (fh, fw):
+        # Visibility / occlusion consistency check against metric depth buffer (RGB-D only)
+        if is_rgbd and frame.depth_m is not None and frame.depth_m.shape == (fh, fw):
+            ix = np.clip(np.rint(px_sel).astype(np.int32), 0, fw - 1)
+            iy = np.clip(np.rint(py_sel).astype(np.int32), 0, fh - 1)
             obs_d = frame.depth_m[iy, ix]
-            vis = (obs_d <= 0.05) | (np.abs(obs_d - z_depth[idx]) <= depth_tol_m)
+            vis = (obs_d <= 0.05) | (np.abs(obs_d - zd_sel) <= depth_tol_m)
             idx = idx[vis]
-            ix = ix[vis]
-            iy = iy[vis]
+            px_sel = px_sel[vis]
+            py_sel = py_sel[vis]
+            dist_sel = dist_sel[vis]
+            cos_sel = cos_sel[vis]
             if idx.size == 0:
                 continue
 
-        sample_rgb = frame.rgb[iy, ix].astype(np.float32)
-        wt = np.power(cos_ang[idx], 3.0) / np.maximum(dist[idx] * 0.5 + 0.5, 0.5)
+        # Smooth bilinear sampling via cv2.remap in 2D blocks (stays well below OpenCV SHRT_MAX=32767)
+        n_sel = idx.size
+        cols_r = 256
+        rows_r = (n_sel + cols_r - 1) // cols_r
+        pad_n = rows_r * cols_r
+        map_x = np.zeros(pad_n, dtype=np.float32)
+        map_y = np.zeros(pad_n, dtype=np.float32)
+        map_x[:n_sel] = px_sel
+        map_y[:n_sel] = py_sel
+        remapped = cv2.remap(
+            frame.rgb,
+            map_x.reshape(rows_r, cols_r),
+            map_y.reshape(rows_r, cols_r),
+            interpolation=cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_REPLICATE,
+        )
+        sample_rgb = remapped.reshape(-1, 3)[:n_sel].astype(np.float32)
+
+        wt = np.power(cos_sel, 3.0) / np.maximum(dist_sel * 0.5 + 0.5, 0.5)
 
         accum_rgb[idx] += sample_rgb * wt[:, None]
         accum_w[idx] += wt
@@ -161,6 +236,8 @@ def _project_and_bake_grid(
     blended[valid] = 0.65 * (accum_rgb[valid] / accum_w[valid, None]) + 0.35 * best_rgb[valid]
     rgb_u8 = np.clip(np.rint(blended), 0, 255).astype(np.uint8).reshape(h, w, 3)
     rgb_clean = _inpaint_holes(rgb_u8, valid.reshape(h, w), fallback_rgb, is_floor=is_floor)
+    if apply_sharpen and coverage_pct >= 15.0:
+        rgb_clean = _apply_gentle_unsharp(rgb_clean, amount=0.16)
     return rgb_clean, round(coverage_pct, 2)
 
 
@@ -251,7 +328,8 @@ def bake_room_pbr_maps(
     walls: Sequence[WallGeometry],
     furniture: Sequence[FurnitureGeometry],
     frames: Sequence[LoadedFrame],
-    tex_size: int = 512,
+    tex_size: int = 1024,
+    is_rgbd: bool = True,
 ) -> tuple[dict[str, PBRMaterialMaps], float]:
     """Bake projective multi-view PBR texture sets for floor, ceiling, and every wall."""
     maps: dict[str, PBRMaterialMaps] = {}
@@ -277,6 +355,8 @@ def bake_room_pbr_maps(
         (168, 134, 96),
         is_floor=True,
         depth_tol_m=0.09,
+        is_rgbd=is_rgbd,
+        apply_sharpen=True,
     )
     maps["floor"] = PBRMaterialMaps(
         name="floor",
@@ -295,7 +375,13 @@ def bake_room_pbr_maps(
     cxx, czz = np.meshgrid(cx_grid, cz_grid)
     ceil_pts = np.stack([cxx, np.full_like(cxx, ceiling_height_m), czz], axis=-1).reshape(-1, 3)
     ceil_base, ceil_cov = _project_and_bake_grid(
-        ceil_pts, (0.0, -1.0, 0.0), frames, (c_tex, c_tex), (232, 230, 224)
+        ceil_pts,
+        (0.0, -1.0, 0.0),
+        frames,
+        (c_tex, c_tex),
+        (232, 230, 224),
+        is_rgbd=is_rgbd,
+        apply_sharpen=False,
     )
     maps["ceiling"] = PBRMaterialMaps(
         name="ceiling",
@@ -307,12 +393,11 @@ def bake_room_pbr_maps(
     )
     coverages.append(ceil_cov)
 
-    # 3. Individual wall PBR maps
+    # 3. Individual wall PBR maps (1024x512 at tex_size=1024)
     for wall in walls:
         wh = tex_size // 2
-        ww = min(tex_size, max(256, int(round(wh * max(wall.length_m / max(wall.height_m, 1.0), 0.75)))))
+        ww = min(tex_size, max(384, int(round(wh * max(wall.length_m / max(wall.height_m, 1.0), 0.75)))))
         us = np.linspace(0.0, wall.length_m, ww, dtype=np.float32)
-        # Note: PNG row 0 is top (glTF flipY=false uses UV v=0 at top or bottom depending on exporter)
         # Standard glTF 2.0: v=0 is TOP row of image! Map row 0 -> Y = ceiling_height_m, row H-1 -> Y = 0.0
         vs = np.linspace(wall.height_m, 0.0, wh, dtype=np.float32)
         uu, vv = np.meshgrid(us, vs)
@@ -321,7 +406,13 @@ def bake_room_pbr_maps(
         wz = wall.start_xz[1] + wall.tangent[2] * uu
         w_pts = np.stack([wx, wy, wz], axis=-1).reshape(-1, 3)
         w_base, w_cov = _project_and_bake_grid(
-            w_pts, wall.inward_normal, frames, (wh, ww), (218, 212, 202)
+            w_pts,
+            wall.inward_normal,
+            frames,
+            (wh, ww),
+            (218, 212, 202),
+            is_rgbd=is_rgbd,
+            apply_sharpen=True,
         )
         maps[wall.wall_id] = PBRMaterialMaps(
             name=wall.wall_id,
