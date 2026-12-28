@@ -927,7 +927,12 @@ def generate_dataset(
         expected_first = root / "frame_000.jpg"
         expected_depth = root / "frame_000_depth.png"
         if expected_first.is_file() and expected_depth.is_file():
-            return root
+            try:
+                existing_gt = json.loads(gt_path.read_text(encoding="utf-8"))
+                if existing_gt == build_ground_truth_dict(spec):
+                    return root
+            except Exception:
+                pass
 
     root.mkdir(parents=True, exist_ok=True)
     seed = sum(ord(ch) * (i + 1) for i, ch in enumerate(dataset_id)) + 2026

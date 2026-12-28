@@ -48,6 +48,24 @@ def test_rgb_only_on_benchmark_dataset_ignores_depth(datasets_root: Path, tmp_pa
     assert m["accuracy_estimate"]["confidence_level"] == "uncalibrated"
     assert res["quality_metrics"]["fused_point_count"] > 100
     assert res["quality_metrics"]["pbr_maps_generated"] is True
+    assert res["quality_metrics"]["texture_coverage_pct"] >= 55.0, (
+        f"Expected rgb_only texture coverage >= 55%, got {res['quality_metrics']['texture_coverage_pct']}%"
+    )
+    gt = json.loads((ds_dir / "ground_truth.json").read_text(encoding="utf-8"))
+    area_err_pct = abs(m["summary"]["floor_area_m2"] - gt["floor_area_m2"]) / gt["floor_area_m2"] * 100.0
+    assert area_err_pct <= 35.0, (
+        f"Expected rgb_only area error <= 35%, got {area_err_pct:.1f}% "
+        f"(est={m['summary']['floor_area_m2']}, gt={gt['floor_area_m2']})"
+    )
+    # Zero blank/flat walls (every wall basecolor PNG must have non-trivial Shannon entropy)
+    wall_tex_paths = sorted((art_dir / "textures").glob("wall_*_basecolor.png"))
+    assert len(wall_tex_paths) == m["summary"]["wall_count"]
+    for wp in wall_tex_paths:
+        arr = np.asarray(Image.open(wp).convert("L"), dtype=np.uint8)
+        hist = np.bincount(arr.ravel(), minlength=256).astype(np.float64)
+        p = hist[hist > 0] / hist.sum()
+        ent = float(-(p * np.log2(p)).sum())
+        assert ent >= 2.0, f"Blank/flat wall texture detected in {wp.name}: entropy={ent:.2f}"
     assert (art_dir / "room.glb").is_file()
     assert (art_dir / "room.ply").is_file()
     assert (art_dir / "room.usdz").is_file()

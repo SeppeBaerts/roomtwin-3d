@@ -59,5 +59,28 @@ def test_lidar_accuracy_all_three_rooms(
         assert qm["fused_point_count"] > 5000
         assert qm["texture_coverage_pct"] >= 60.0
         assert qm["pbr_maps_generated"] is True
-        assert len(m["furniture"]) >= 2, f"{ds_id} detected too few furniture clusters: {m['furniture']}"
+        assert len(m["furniture"]) == gt["furniture_count"], (
+            f"{ds_id} expected {gt['furniture_count']} furniture items, got {len(m['furniture'])}: "
+            f"{[f['label'] for f in m['furniture']]}"
+        )
         assert len(m["light_portals"]) >= 1
+
+        # Exact opening wall placement & type verification (Loop 1 regression)
+        expected_openings = {
+            "modern_living_room": {("window", "wall_2"), ("door", "wall_0")},
+            "l_shaped_kitchen": {("window", "wall_2"), ("door", "wall_4")},
+            "master_bedroom": {("window", "wall_2"), ("door", "wall_0")},
+        }
+        got_openings = {(op["opening_type"], op["wall_id"]) for op in m["openings"]}
+        assert got_openings == expected_openings[ds_id], (
+            f"{ds_id} openings mismatch: got {got_openings}, expected {expected_openings[ds_id]}"
+        )
+        if ds_id == "l_shaped_kitchen":
+            assert any(f["label"] == "Dining Table" for f in m["furniture"]), (
+                f"Expected Dining Table in kitchen, got {[f['label'] for f in m['furniture']]}"
+            )
+        if ds_id == "master_bedroom":
+            labels = {f["label"] for f in m["furniture"]}
+            assert "Bed" in labels and "Wardrobe" in labels, (
+                f"Expected Bed and Wardrobe in master_bedroom, got {labels}"
+            )

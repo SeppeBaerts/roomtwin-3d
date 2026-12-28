@@ -186,9 +186,18 @@ def run_reconstruction_pipeline(
     timings_ms["ingesting"] = round((time.perf_counter() - t0) * 1000.0, 2)
 
     # Stage 2 & 3: estimating_poses & fusing_geometry
+    has_manifest_poses = bool(
+        manifest is not None
+        and "frames" in manifest
+        and len(manifest["frames"]) == len(frames)
+        and all(
+            isinstance(e.get("pose_c2w_4x4"), list) and len(e["pose_c2w_4x4"]) == 16
+            for e in manifest["frames"]
+        )
+    )
     scale_calibrated = True
     scale_factor = 1.0
-    if is_rgbd:
+    if is_rgbd and has_manifest_poses:
         t0 = time.perf_counter()
         report("estimating_poses", 25.0)
         # Validate pose matrices in RGB-D mode
@@ -202,6 +211,48 @@ def run_reconstruction_pipeline(
                     u[:, -1] *= -1
                     r_clean = u @ vt
                 f.pose_c2w[0:3, 0:3] = r_clean
+        timings_ms["estimating_poses"] = round((time.perf_counter() - t0) * 1000.0, 2)
+
+        t0 = time.perf_counter()
+        report("fusing_geometry", 45.0)
+        cloud = fuse_rgbd_frames(frames, voxel_size_m=0.03, pixel_stride=2)
+        timings_ms["fusing_geometry"] = round((time.perf_counter() - t0) * 1000.0, 2)
+    elif is_rgbd and not has_manifest_poses:
+        # Depth maps provided without camera poses: estimate relative poses via RGB SfM
+        # instead of stacking all frames at identity pose, and mark uncalibrated unless referenced.
+        t0 = time.perf_counter()
+        report("estimating_poses", 25.0)
+        saved_depths = [f.depth_m.copy() if f.depth_m is not None else None for f in frames]
+        saved_confs = [f.confidence.copy() if f.confidence is not None else None for f in frames]
+        _, _, sfm_scale, sfm_warnings = reconstruct_rgb_only(frames, scale_reference_m=scale_reference_m)
+        # Align SfM pose translations to observed metric depth median ratio
+        depth_ratios: list[float] = []
+        for f, orig_d in zip(frames, saved_depths):
+            if orig_d is not None and f.depth_m is not None:
+                valid_m = (orig_d > 0.25) & (orig_d < 8.0) & (f.depth_m > 0.25) & (f.depth_m < 8.0)
+                if np.count_nonzero(valid_m) >= 50:
+                    ratio = float(np.median(orig_d[valid_m] / np.maximum(f.depth_m[valid_m], 0.1)))
+                    if 0.25 <= ratio <= 4.0:
+                        depth_ratios.append(ratio)
+        if depth_ratios:
+            d_corr = float(np.median(depth_ratios))
+            for f in frames:
+                f.pose_c2w[0:3, 3] *= d_corr
+            scale_factor = round(float(sfm_scale * d_corr), 5)
+        else:
+            scale_factor = sfm_scale
+        # Restore real uploaded depth & confidence maps for metric fusion
+        for f, orig_d, orig_c in zip(frames, saved_depths, saved_confs):
+            f.depth_m = orig_d
+            f.confidence = orig_c
+
+        scale_calibrated = scale_reference_m is not None
+        warnings.append(
+            "Depth maps were uploaded without manifest camera poses (pose_c2w_4x4); "
+            "estimated relative camera poses via RGB SfM and marked scale_calibrated=False "
+            "until verified with /calibrate-scale."
+        )
+        warnings.extend(sfm_warnings)
         timings_ms["estimating_poses"] = round((time.perf_counter() - t0) * 1000.0, 2)
 
         t0 = time.perf_counter()
@@ -232,7 +283,7 @@ def run_reconstruction_pipeline(
     t0 = time.perf_counter()
     report("baking_textures", 78.0)
     surface_maps, tex_cov_pct = bake_room_pbr_maps(
-        floor_poly, ceiling_height_m, walls, furniture, frames, tex_size=512
+        floor_poly, ceiling_height_m, walls, furniture, frames, tex_size=1024, is_rgbd=is_rgbd
     )
     bake_ms = (time.perf_counter() - t0) * 1000.0
     timings_ms["baking_textures"] = round(bake_ms * 0.72, 2)

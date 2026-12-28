@@ -195,17 +195,19 @@ def _extract_rectilinear_polygon(
     z_peaks = _find_axis_plane_peaks(z_wall_vals, bin_size=0.02, min_support_frac=0.07)
 
     # Fallback bounds from cloud percentiles if peaks are too sparse (e.g., sparse RGB-only SfM)
-    x_min_fb = float(np.percentile(cloud_xz[:, 0], 1.0))
-    x_max_fb = float(np.percentile(cloud_xz[:, 0], 99.0))
-    z_min_fb = float(np.percentile(cloud_xz[:, 1], 1.0))
-    z_max_fb = float(np.percentile(cloud_xz[:, 1], 99.0))
+    lo_p = 1.0 if is_rgbd else 4.0
+    hi_p = 99.0 if is_rgbd else 96.0
+    x_min_fb = float(np.percentile(cloud_xz[:, 0], lo_p))
+    x_max_fb = float(np.percentile(cloud_xz[:, 0], hi_p))
+    z_min_fb = float(np.percentile(cloud_xz[:, 1], lo_p))
+    z_max_fb = float(np.percentile(cloud_xz[:, 1], hi_p))
 
-    if not is_rgbd or len(x_peaks) < 2 or len(z_peaks) < 2:
+    if len(x_peaks) < 2 or len(z_peaks) < 2:
         # Clean rectangular fallback from bounds snapped to available peaks
-        x0 = x_peaks[0] if x_peaks else x_min_fb
-        x1 = x_peaks[-1] if len(x_peaks) >= 2 else x_max_fb
-        z0 = z_peaks[0] if z_peaks else z_min_fb
-        z1 = z_peaks[-1] if len(z_peaks) >= 2 else z_max_fb
+        x0 = x_peaks[0] if (is_rgbd and x_peaks) else x_min_fb
+        x1 = x_peaks[-1] if (is_rgbd and len(x_peaks) >= 2) else x_max_fb
+        z0 = z_peaks[0] if (is_rgbd and z_peaks) else z_min_fb
+        z1 = z_peaks[-1] if (is_rgbd and len(z_peaks) >= 2) else z_max_fb
         if (x1 - x0) < 1.2:
             cx = 0.5 * (x0 + x1)
             x0, x1 = cx - 2.0, cx + 2.0
@@ -372,6 +374,7 @@ def _project_wall_rgb_grid(
     wall: WallGeometry,
     frames: Sequence[LoadedFrame],
     res_per_m: int = 36,
+    is_rgbd: bool = True,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Project multi-view RGB frames onto a wall plane grid (H_g, W_g, 3) + valid mask."""
     gw = max(16, int(round(wall.length_m * res_per_m)))
@@ -399,7 +402,7 @@ def _project_wall_rgb_grid(
         dist = np.linalg.norm(diff, axis=1)
         view_dir = -diff / np.maximum(dist[:, None], 1e-4)
         cos_ang = np.sum(view_dir * wnrm[None, :], axis=1)
-        in_front_wall = cos_ang > 0.18
+        in_front_wall = cos_ang > (0.18 if is_rgbd else 0.08)
 
         pcam = diff @ rot  # R_wc = rot.T -> diff @ rot
         z_depth = -pcam[:, 2]
@@ -410,7 +413,7 @@ def _project_wall_rgb_grid(
         inside = (
             in_front_wall
             & (z_depth > 0.18)
-            & (z_depth < 8.5)
+            & (z_depth < 10.0)
             & (px >= 1.0)
             & (px <= w - 2.0)
             & (py >= 1.0)
@@ -422,8 +425,8 @@ def _project_wall_rgb_grid(
         ix = np.clip(np.rint(px[idx]).astype(np.int32), 0, w - 1)
         iy = np.clip(np.rint(py[idx]).astype(np.int32), 0, h - 1)
 
-        # Depth occlusion check: reject pixels blocked by furniture closer to camera
-        if frame.depth_m is not None and frame.depth_m.shape == (h, w):
+        # Depth occlusion check: reject pixels blocked by furniture closer to camera (metric depth only)
+        if is_rgbd and frame.depth_m is not None and frame.depth_m.shape == (h, w):
             obs_d = frame.depth_m[iy, ix]
             vis = (obs_d <= 0.05) | (np.abs(obs_d - z_depth[idx]) < 0.16)
             idx = idx[vis]
@@ -446,8 +449,9 @@ def _detect_openings_on_walls(
     walls: Sequence[WallGeometry],
     frames: Sequence[LoadedFrame],
     ceiling_height_m: float,
+    is_rgbd: bool = True,
 ) -> list[OpeningGeometry]:
-    """Detect windows (bright cool daylight sky contrast) and doors (floor-touching wood contrast)."""
+    """Detect windows (cool daylight sky contrast) and doors (floor-touching chromatic wood contrast)."""
     win_candidates: list[tuple[float, WallGeometry, int, int, int, int, int]] = []
     door_candidates: list[tuple[float, WallGeometry, int, int, int, int, int]] = []
 
@@ -455,7 +459,7 @@ def _detect_openings_on_walls(
     for wall in walls:
         if wall.length_m < 1.1:
             continue
-        grid, valid = _project_wall_rgb_grid(wall, frames, res_per_m=res)
+        grid, valid = _project_wall_rgb_grid(wall, frames, res_per_m=res, is_rgbd=is_rgbd)
         if np.count_nonzero(valid) < 0.25 * valid.size:
             continue
         gh, gw = valid.shape
@@ -466,18 +470,15 @@ def _detect_openings_on_walls(
             continue
         med_rgb = np.median(mid_rgb.astype(np.float32), axis=0)
         med_lum = float(0.299 * med_rgb[0] + 0.587 * med_rgb[1] + 0.114 * med_rgb[2])
+        med_rmb = float(med_rgb[0] - med_rgb[2])
 
         gf = grid.astype(np.float32)
         lum = 0.299 * gf[..., 0] + 0.587 * gf[..., 1] + 0.114 * gf[..., 2]
         diff = np.linalg.norm(gf - med_rgb[None, None, :], axis=-1)
 
-        # Window cue: noticeably blue/bright sky daylight above plaster luminance (never dark framed art)
+        # Window cue: cool daylight sky contrast (B > R), strictly rejecting warm sunlit plaster glare
         b_minus_r = gf[..., 2] - gf[..., 0]
-        g_minus_r = gf[..., 1] - gf[..., 0]
-        sky_like = valid & (
-            ((b_minus_r > 22.0) & (lum > 120.0))
-            | ((lum > max(202.0, med_lum + 42.0)) & (g_minus_r > -2.0))
-        )
+        sky_like = valid & (b_minus_r > 20.0) & (lum > 115.0)
         sky_like[: max(1, int(0.02 * gh)), :] = False
         sky_like[int(0.95 * gh) :, :] = False
         sky_mask = ndimage.binary_closing(sky_like, iterations=3)
@@ -493,8 +494,13 @@ def _detect_openings_on_walls(
             y0, y1 = int(ys.min()), int(ys.max())
             wm = (x1 - x0 + 1) / res
             hm = (y1 - y0 + 1) / res
+            sill = y0 / res
             fill_ratio = float(xs.size) / max(float((x1 - x0 + 1) * (y1 - y0 + 1)), 1.0)
             area = wm * hm
+            # Standard windows sit at sill >= 0.45 m; full-height balcony glass doors allowed if tall & strongly sky-blue
+            is_balcony_glass = sill <= 0.44 and hm >= 1.55 and wm >= 1.15
+            if not (sill >= 0.45 or is_balcony_glass):
+                continue
             if 0.80 <= wm <= min(3.8, wall.length_m - 0.15) and 0.80 <= hm <= ceiling_height_m - 0.25 and fill_ratio >= 0.56:
                 patch = gf[y0 : y1 + 1, x0 : x1 + 1]
                 mean_lum = float(np.mean(0.299 * patch[..., 0] + 0.587 * patch[..., 1] + 0.114 * patch[..., 2]))
@@ -516,14 +522,22 @@ def _detect_openings_on_walls(
                     ring_arr = np.concatenate(ring_lum)
                     if ring_arr.size > 0 and float(np.percentile(ring_arr, 25)) < med_lum - 55.0:
                         has_dark_frame = True
-                if not has_dark_frame and mean_lum > max(155.0, med_lum + 8.0) and (mean_bmr > 16.0 or mean_lum > med_lum + 35.0):
+                if not has_dark_frame and mean_lum > max(145.0, med_lum + 5.0) and mean_bmr > 18.0:
                     score = area * (1.0 + max(mean_bmr, 0.0) / 35.0)
                     win_candidates.append((score, wall, x0, x1, y0, y1, res))
 
-        # Door cue: floor-touching dark/warm wood panel region (not window)
-        dark_warm = valid & (diff > 48.0) & (lum < med_lum - 30.0) & (gf[..., 0] >= gf[..., 2] + 5.0)
-        # Focus on plausible door vertical band [0.06..2.28 m] skipping floor seam strip
-        y_bot_min = min(gh - 1, max(2, int(0.06 * res)))
+        # Door cue: floor-touching chromatic warm-wood panel (rejects same-hue shaded wall corners!)
+        r_minus_b = gf[..., 0] - gf[..., 2]
+        rmb_thresh = max(med_rmb + 12.0, 20.0)
+        dark_warm = (
+            valid
+            & (diff > 45.0)
+            & (lum < med_lum - 24.0)
+            & (r_minus_b >= rmb_thresh)
+            & (gf[..., 0] > gf[..., 2] * 1.18)
+        )
+        # Focus on plausible door vertical band [0.05..2.28 m] skipping floor seam strip
+        y_bot_min = min(gh - 1, max(2, int(0.05 * res)))
         y_top_max = min(gh, int(2.28 * res))
         door_zone = np.zeros_like(dark_warm)
         door_zone[y_bot_min:y_top_max, :] = dark_warm[y_bot_min:y_top_max, :]
@@ -537,7 +551,7 @@ def _detect_openings_on_walls(
         labeled_d, nd = ndimage.label(door_mask)
         for cid in range(1, nd + 1):
             ys, xs = np.nonzero(labeled_d == cid)
-            if xs.size < 120:
+            if xs.size < 140:
                 continue
             x0, x1 = int(xs.min()), int(xs.max())
             y0, y1 = int(ys.min()), int(ys.max())
@@ -545,14 +559,23 @@ def _detect_openings_on_walls(
             hm = (y1 - y0 + 1) / res
             sill = y0 / res
             fill_ratio = float(xs.size) / max(float((x1 - x0 + 1) * (y1 - y0 + 1)), 1.0)
-            # Doors reach near floor and are taller than wide
-            if sill <= 0.25 and 0.62 <= wm <= 1.28 and 1.65 <= hm <= min(2.35, ceiling_height_m - 0.15) and fill_ratio >= 0.50:
-                score = wm * hm * fill_ratio
+            # Verify real door extends cleanly down to the floor (rejects hanging dark wall art)
+            bot_end = min(y1 + 1, max(y0 + 2, int(0.55 * res)))
+            bot_support = float(np.mean(dark_warm[y0:bot_end, x0 : x1 + 1])) if bot_end > y0 else 0.0
+            if (
+                sill <= 0.15
+                and 0.62 <= wm <= 1.25
+                and 1.80 <= hm <= min(2.35, ceiling_height_m - 0.15)
+                and fill_ratio >= 0.52
+                and bot_support >= 0.38
+            ):
+                score = wm * hm * fill_ratio * (0.5 + bot_support)
                 door_candidates.append((score, wall, x0, x1, y0, y1, res))
 
     openings: list[OpeningGeometry] = []
     win_candidates.sort(key=lambda t: t[0], reverse=True)
     used_win_walls: set[int] = set()
+    placed_win_spans: dict[int, list[tuple[float, float]]] = {}
     w_idx = 0
     for _, wall, x0, x1, y0, y1, r in win_candidates:
         if wall.index in used_win_walls:
@@ -564,6 +587,7 @@ def _detect_openings_on_walls(
         wm = min((x1 - x0 + 1) / r, wall.length_m - off)
         sill = max(0.0, y0 / r)
         hm = min((y1 - y0 + 1) / r, wall.height_m - sill)
+        placed_win_spans.setdefault(wall.index, []).append((off, off + wm))
         mid_u = off + wm * 0.5
         mid_v = sill + hm * 0.5
         cx = wall.start_xz[0] + wall.tangent[0] * mid_u
@@ -581,7 +605,7 @@ def _detect_openings_on_walls(
                 center_xyz=(round(cx, 3), round(mid_v, 3), round(cz, 3)),
                 inward_normal=wall.inward_normal,
                 tangent=wall.tangent,
-                style="balcony_glass" if sill < 0.25 else "daylight_mullion",
+                style="balcony_glass" if sill < 0.45 else "daylight_mullion",
             )
         )
         w_idx += 1
@@ -590,13 +614,16 @@ def _detect_openings_on_walls(
     used_door_walls: set[int] = set()
     d_idx = 0
     for _, wall, x0, x1, y0, y1, r in door_candidates:
-        if wall.index in used_door_walls or wall.index in used_win_walls:
+        if wall.index in used_door_walls:
+            continue
+        off = max(0.0, x0 / r)
+        wm = min((x1 - x0 + 1) / r, wall.length_m - off)
+        # Only skip if horizontally overlapping a window on the same wall (do NOT drop non-overlapping doors!)
+        if any(not (off + wm <= ws0 or off >= ws1) for ws0, ws1 in placed_win_spans.get(wall.index, [])):
             continue
         if d_idx >= 2:
             break
         used_door_walls.add(wall.index)
-        off = max(0.0, x0 / r)
-        wm = min((x1 - x0 + 1) / r, wall.length_m - off)
         hm = min(max(y1 / r, 1.95), wall.height_m - 0.12)
         mid_u = off + wm * 0.5
         cx = wall.start_xz[0] + wall.tangent[0] * mid_u
@@ -681,6 +708,18 @@ def _classify_furniture(dims: tuple[float, float, float], wall_dist: float, min_
     return "object", "Interior Object", "furniture"
 
 
+def _clamp_rgb(col: Sequence[float], lo: int = 28, hi: int = 242) -> tuple[int, int, int]:
+    return (
+        int(np.clip(round(float(col[0])), lo, hi)),
+        int(np.clip(round(float(col[1])), lo, hi)),
+        int(np.clip(round(float(col[2])), lo, hi)),
+    )
+
+
+def _shade_rgb(col: tuple[int, int, int], factor: float) -> tuple[int, int, int]:
+    return _clamp_rgb((col[0] * factor, col[1] * factor, col[2] * factor))
+
+
 def _build_multipart_furniture(
     pts: np.ndarray,
     cols: np.ndarray,
@@ -688,67 +727,450 @@ def _build_multipart_furniture(
     dims: tuple[float, float, float],
     slug: str,
 ) -> list[FurniturePartMesh]:
-    """Generate real point-cloud-colored multi-part box geometry for a furniture cluster."""
+    """Generate detailed architectural multi-part furniture geometry with PBR material kinds."""
     cx, cy, cz = center
     sx, sy, sz = dims
-    med_col = tuple(int(np.clip(c, 25, 245)) for c in np.median(cols, axis=0))
+    med_col = _clamp_rgb(np.median(cols, axis=0))
 
-    # Build 2-4 sub-parts derived directly from horizontal/vertical slices of actual points
     rel = pts - np.array([cx, cy, cz], dtype=np.float32)
-    y_norm = (pts[:, 1]) / max(sy, 0.2)
+    y_norm = np.clip((pts[:, 1] - (cy - sy * 0.5)) / max(sy, 0.2), 0.0, 1.0)
 
     parts: list[FurniturePartMesh] = []
     if slug == "sofa":
-        low_m = y_norm < 0.52
-        high_m = y_norm >= 0.52
-        c_low = tuple(int(c) for c in np.median(cols[low_m], axis=0)) if np.any(low_m) else med_col
-        c_high = tuple(int(c) for c in np.median(cols[high_m], axis=0)) if np.any(high_m) else med_col
-        parts.append(FurniturePartMesh((0.0, -sy * 0.24, 0.0), (sx * 0.96, sy * 0.48, sz * 0.98), c_low, 0.90, 0.02))
-        if np.any(high_m):
-            hx = float(np.median(rel[high_m, 0]))
-            hz = float(np.median(rel[high_m, 2]))
-            if sx < sz:
-                parts.append(FurniturePartMesh((hx, sy * 0.22, 0.0), (sx * 0.28, sy * 0.54, sz * 0.98), c_high, 0.92, 0.02))
-            else:
-                parts.append(FurniturePartMesh((0.0, sy * 0.22, hz), (sx * 0.98, sy * 0.54, sz * 0.28), c_high, 0.92, 0.02))
+        low_m = y_norm < 0.50
+        high_m = y_norm >= 0.50
+        c_base = _clamp_rgb(np.median(cols[low_m], axis=0)) if np.any(low_m) else med_col
+        c_back = _clamp_rgb(np.median(cols[high_m], axis=0)) if np.any(high_m) else _shade_rgb(c_base, 0.90)
+        c_cush = _shade_rgb(c_base, 1.06)
+        c_arm = _shade_rgb(c_base, 0.88)
+        c_leg = (72, 52, 36)
+
+        leg_h = min(0.11, sy * 0.14)
+        plinth_h = sy * 0.24
+        cush_h = sy * 0.17
+        arm_h = sy * 0.52
+        back_h = sy * 0.62
+
+        # 4 tapered wood legs
+        leg_w = 0.055
+        for lx in (-sx * 0.42, sx * 0.42):
+            for lz in (-sz * 0.44, sz * 0.44):
+                parts.append(
+                    FurniturePartMesh((lx, -sy * 0.5 + leg_h * 0.5, lz), (leg_w, leg_h, leg_w), c_leg, 0.44, 0.04, "wood")
+                )
+
+        # Upholstered plinth base
+        plinth_y = -sy * 0.5 + leg_h + plinth_h * 0.5
+        parts.append(
+            FurniturePartMesh((0.0, plinth_y, 0.0), (sx * 0.94, plinth_h, sz * 0.96), c_base, 0.88, 0.02, "fabric")
+        )
+
+        # Determine sofa long axis & backrest side from upper-point centroid
+        along_z = sz >= sx
+        hx = float(np.median(rel[high_m, 0])) if np.any(high_m) else -sx * 0.30
+        hz = float(np.median(rel[high_m, 2])) if np.any(high_m) else -sz * 0.30
+        back_sign_x = -1.0 if hx <= 0.0 else 1.0
+        back_sign_z = -1.0 if hz <= 0.0 else 1.0
+
+        cush_y = -sy * 0.5 + leg_h + plinth_h + cush_h * 0.5
+        back_y = -sy * 0.5 + leg_h + plinth_h * 0.65 + back_h * 0.5
+        arm_y = -sy * 0.5 + leg_h + arm_h * 0.5
+
+        if along_z:
+            arm_t = min(0.18, sz * 0.10)
+            inner_z = max(0.30, sz * 0.96 - 2.0 * arm_t)
+            back_t = min(0.24, sx * 0.26)
+            seat_x = sx * 0.94 - back_t
+            seat_ox = -back_sign_x * (back_t * 0.45)
+            # Armrests (left & right ends along Z)
+            for sgn in (-1.0, 1.0):
+                parts.append(
+                    FurniturePartMesh(
+                        (0.0, arm_y, sgn * (sz * 0.48 - arm_t * 0.5)),
+                        (sx * 0.92, arm_h, arm_t),
+                        c_arm,
+                        0.90,
+                        0.02,
+                        "fabric",
+                    )
+                )
+            # Backrest
+            parts.append(
+                FurniturePartMesh(
+                    (back_sign_x * (sx * 0.47 - back_t * 0.5), back_y, 0.0),
+                    (back_t, back_h, sz * 0.96),
+                    c_back,
+                    0.90,
+                    0.02,
+                    "fabric",
+                )
+            )
+            # 3 segmented seat cushions
+            seg_z = inner_z / 3.0
+            for k in (-1, 0, 1):
+                parts.append(
+                    FurniturePartMesh(
+                        (seat_ox, cush_y, k * seg_z),
+                        (seat_x * 0.96, cush_h, seg_z * 0.94),
+                        c_cush,
+                        0.92,
+                        0.01,
+                        "fabric",
+                    )
+                )
+            # 2 contrasting accent throw pillows
+            pillow_x = back_sign_x * (sx * 0.47 - back_t - 0.11)
+            pillow_y = cush_y + cush_h * 0.5 + 0.14
+            parts.append(
+                FurniturePartMesh((pillow_x, pillow_y, -inner_z * 0.34), (0.16, 0.30, 0.32), (176, 102, 74), 0.92, 0.01, "fabric")
+            )
+            parts.append(
+                FurniturePartMesh((pillow_x, pillow_y, inner_z * 0.34), (0.16, 0.30, 0.32), (124, 146, 128), 0.92, 0.01, "fabric")
+            )
+        else:
+            arm_t = min(0.18, sx * 0.10)
+            inner_x = max(0.30, sx * 0.96 - 2.0 * arm_t)
+            back_t = min(0.24, sz * 0.26)
+            seat_z = sz * 0.94 - back_t
+            seat_oz = -back_sign_z * (back_t * 0.45)
+            for sgn in (-1.0, 1.0):
+                parts.append(
+                    FurniturePartMesh(
+                        (sgn * (sx * 0.48 - arm_t * 0.5), arm_y, 0.0),
+                        (arm_t, arm_h, sz * 0.92),
+                        c_arm,
+                        0.90,
+                        0.02,
+                        "fabric",
+                    )
+                )
+            parts.append(
+                FurniturePartMesh(
+                    (0.0, back_y, back_sign_z * (sz * 0.47 - back_t * 0.5)),
+                    (sx * 0.96, back_h, back_t),
+                    c_back,
+                    0.90,
+                    0.02,
+                    "fabric",
+                )
+            )
+            seg_x = inner_x / 3.0
+            for k in (-1, 0, 1):
+                parts.append(
+                    FurniturePartMesh(
+                        (k * seg_x, cush_y, seat_oz),
+                        (seg_x * 0.94, cush_h, seat_z * 0.96),
+                        c_cush,
+                        0.92,
+                        0.01,
+                        "fabric",
+                    )
+                )
+            pillow_z = back_sign_z * (sz * 0.47 - back_t - 0.11)
+            pillow_y = cush_y + cush_h * 0.5 + 0.14
+            parts.append(
+                FurniturePartMesh((-inner_x * 0.34, pillow_y, pillow_z), (0.32, 0.30, 0.16), (176, 102, 74), 0.92, 0.01, "fabric")
+            )
+            parts.append(
+                FurniturePartMesh((inner_x * 0.34, pillow_y, pillow_z), (0.32, 0.30, 0.16), (124, 146, 128), 0.92, 0.01, "fabric")
+            )
+
+    elif slug == "armchair":
+        # Recognizable lounge armchair: 4 wooden legs, upholstered seat + cushion, arms, tall backrest, lumbar pillow
+        c_uphol = med_col
+        c_cush = _shade_rgb(med_col, 1.12)
+        c_wood = (84, 60, 42)
+        leg_h = min(0.18, sy * 0.22)
+        seat_h = sy * 0.20
+        cush_h = sy * 0.15
+        arm_h = sy * 0.44
+        back_h = sy * 0.58
+
+        for lx in (-sx * 0.38, sx * 0.38):
+            for lz in (-sz * 0.38, sz * 0.38):
+                parts.append(
+                    FurniturePartMesh((lx, -sy * 0.5 + leg_h * 0.5, lz), (0.05, leg_h, 0.05), c_wood, 0.44, 0.04, "wood")
+                )
+        seat_y = -sy * 0.5 + leg_h + seat_h * 0.5
+        cush_y = -sy * 0.5 + leg_h + seat_h + cush_h * 0.5
+        parts.append(
+            FurniturePartMesh((0.0, seat_y, 0.0), (sx * 0.86, seat_h, sz * 0.84), c_uphol, 0.88, 0.02, "fabric")
+        )
+        parts.append(
+            FurniturePartMesh((0.0, cush_y, sz * 0.04), (sx * 0.72, cush_h, sz * 0.68), c_cush, 0.92, 0.01, "fabric")
+        )
+        # Left & right sculpted arms
+        arm_w = min(0.11, sx * 0.15)
+        arm_y = -sy * 0.5 + leg_h + arm_h * 0.5
+        for sgn in (-1.0, 1.0):
+            parts.append(
+                FurniturePartMesh((sgn * (sx * 0.43 - arm_w * 0.5), arm_y, 0.0), (arm_w, arm_h, sz * 0.84), c_wood, 0.42, 0.04, "wood")
+            )
+        # Backrest oriented toward upper-point centroid
+        high_m = y_norm >= 0.55
+        hz = float(np.median(rel[high_m, 2])) if np.any(high_m) else -sz * 0.30
+        bz_sgn = -1.0 if hz <= 0.0 else 1.0
+        back_t = min(0.17, sz * 0.24)
+        back_y = -sy * 0.5 + leg_h + seat_h * 0.5 + back_h * 0.5
+        parts.append(
+            FurniturePartMesh((0.0, back_y, bz_sgn * (sz * 0.42 - back_t * 0.5)), (sx * 0.84, back_h, back_t), c_uphol, 0.90, 0.02, "fabric")
+        )
+        # Small cream lumbar accent pillow
+        parts.append(
+            FurniturePartMesh(
+                (0.0, cush_y + cush_h * 0.5 + 0.10, bz_sgn * (sz * 0.42 - back_t - 0.07)),
+                (sx * 0.54, 0.20, 0.12),
+                (224, 218, 206),
+                0.92,
+                0.01,
+                "fabric",
+            )
+        )
+
     elif slug in ("coffee_table", "dining_table"):
         top_m = y_norm >= 0.72
         leg_m = y_norm < 0.72
-        c_top = tuple(int(c) for c in np.median(cols[top_m], axis=0)) if np.any(top_m) else med_col
-        c_leg = tuple(int(c) for c in np.median(cols[leg_m], axis=0)) if np.any(leg_m) else (65, 52, 42)
-        top_t = min(0.09, sy * 0.20)
-        parts.append(FurniturePartMesh((0.0, sy * 0.5 - top_t * 0.5, 0.0), (sx, top_t, sz), c_top, 0.42, 0.04))
+        c_top = _clamp_rgb(np.median(cols[top_m], axis=0)) if np.any(top_m) else med_col
+        c_leg = _clamp_rgb(np.median(cols[leg_m], axis=0)) if np.any(leg_m) else (64, 52, 42)
+        top_t = min(0.065, sy * 0.16)
+        apron_t = min(0.06, sy * 0.12)
+        # Overhanging beveled tabletop
+        parts.append(
+            FurniturePartMesh((0.0, sy * 0.5 - top_t * 0.5, 0.0), (sx, top_t, sz), c_top, 0.38, 0.04, "wood")
+        )
+        # Recessed under-apron frame
+        parts.append(
+            FurniturePartMesh(
+                (0.0, sy * 0.5 - top_t - apron_t * 0.5, 0.0),
+                (sx * 0.84, apron_t, sz * 0.84),
+                _shade_rgb(c_top, 0.82),
+                0.44,
+                0.04,
+                "wood",
+            )
+        )
+        # 4 inset legs
         leg_h = max(0.10, sy - top_t)
-        leg_w = min(0.08, min(sx, sz) * 0.14)
-        for lx in (-sx * 0.42, sx * 0.42):
-            for lz in (-sz * 0.42, sz * 0.42):
-                parts.append(FurniturePartMesh((lx, -sy * 0.5 + leg_h * 0.5, lz), (leg_w, leg_h, leg_w), c_leg, 0.50, 0.06))
+        leg_w = min(0.065, min(sx, sz) * 0.11)
+        leg_mat = "metal" if slug == "dining_table" and max(c_leg) < 95 else "wood"
+        for lx in (-sx * 0.40, sx * 0.40):
+            for lz in (-sz * 0.40, sz * 0.40):
+                parts.append(
+                    FurniturePartMesh((lx, -sy * 0.5 + leg_h * 0.5, lz), (leg_w, leg_h, leg_w), c_leg, 0.45, 0.12 if leg_mat == "metal" else 0.04, leg_mat)
+                )
+        # Lower magazine shelf on coffee table
+        if slug == "coffee_table" and sy >= 0.32:
+            parts.append(
+                FurniturePartMesh((0.0, -sy * 0.5 + leg_h * 0.28, 0.0), (sx * 0.78, 0.032, sz * 0.80), c_top, 0.42, 0.04, "wood")
+            )
+
     elif slug in ("island", "cabinet"):
-        top_m = y_norm >= 0.85
-        body_m = y_norm < 0.85
-        c_top = tuple(int(c) for c in np.median(cols[top_m], axis=0)) if np.any(top_m) else (225, 224, 222)
-        c_body = tuple(int(c) for c in np.median(cols[body_m], axis=0)) if np.any(body_m) else med_col
-        top_t = 0.08
-        parts.append(FurniturePartMesh((0.0, -top_t * 0.5, 0.0), (sx * 0.94, max(0.20, sy - top_t), sz * 0.96), c_body, 0.48, 0.05))
-        parts.append(FurniturePartMesh((0.0, sy * 0.5 - top_t * 0.5, 0.0), (sx, top_t, sz), c_top, 0.22, 0.08))
+        top_m = y_norm >= 0.84
+        body_m = y_norm < 0.84
+        c_top = _clamp_rgb(np.median(cols[top_m], axis=0)) if np.any(top_m) else (232, 230, 226)
+        c_body = _clamp_rgb(np.median(cols[body_m], axis=0)) if np.any(body_m) else med_col
+        c_panel = _shade_rgb(c_body, 0.90)
+        c_toe = _shade_rgb(c_body, 0.58)
+        c_pull = (194, 162, 92)
+
+        top_t = min(0.065, sy * 0.10)
+        toe_h = min(0.09, sy * 0.11)
+        body_h = max(0.20, sy - top_t - toe_h)
+
+        # Recessed dark toe-kick plinth
+        parts.append(
+            FurniturePartMesh((0.0, -sy * 0.5 + toe_h * 0.5, 0.0), (sx * 0.86, toe_h, sz * 0.90), c_toe, 0.65, 0.05, "lacquer")
+        )
+        # Main cabinetry carcass
+        body_y = -sy * 0.5 + toe_h + body_h * 0.5
+        parts.append(
+            FurniturePartMesh((0.0, body_y, 0.0), (sx * 0.93, body_h, sz * 0.95), c_body, 0.40, 0.04, "lacquer")
+        )
+        # Overhanging veined Carrara marble countertop
+        parts.append(
+            FurniturePartMesh((0.0, sy * 0.5 - top_t * 0.5, 0.0), (sx, top_t, sz), c_top, 0.20, 0.06, "marble")
+        )
+        # Shaker door panel reliefs + brushed brass pulls along the long front faces
+        along_z = sz >= sx
+        n_doors = max(2, min(4, int(round(max(sx, sz) / 0.72))))
+        if along_z:
+            door_w = (sz * 0.92) / n_doors
+            for di in range(n_doors):
+                dz = -sz * 0.46 + (di + 0.5) * door_w
+                for sgn in (-1.0, 1.0):
+                    parts.append(
+                        FurniturePartMesh(
+                            (sgn * (sx * 0.47), body_y, dz),
+                            (0.022, body_h * 0.82, door_w * 0.86),
+                            c_panel,
+                            0.42,
+                            0.04,
+                            "lacquer",
+                        )
+                    )
+                    parts.append(
+                        FurniturePartMesh(
+                            (sgn * (sx * 0.488), body_y + body_h * 0.22, dz),
+                            (0.024, 0.025, min(0.18, door_w * 0.35)),
+                            c_pull,
+                            0.24,
+                            0.85,
+                            "metal",
+                        )
+                    )
+        else:
+            door_w = (sx * 0.92) / n_doors
+            for di in range(n_doors):
+                dx = -sx * 0.46 + (di + 0.5) * door_w
+                for sgn in (-1.0, 1.0):
+                    parts.append(
+                        FurniturePartMesh(
+                            (dx, body_y, sgn * (sz * 0.47)),
+                            (door_w * 0.86, body_h * 0.82, 0.022),
+                            c_panel,
+                            0.42,
+                            0.04,
+                            "lacquer",
+                        )
+                    )
+                    parts.append(
+                        FurniturePartMesh(
+                            (dx, body_y + body_h * 0.22, sgn * (sz * 0.488)),
+                            (min(0.18, door_w * 0.35), 0.025, 0.024),
+                            c_pull,
+                            0.24,
+                            0.85,
+                            "metal",
+                        )
+                    )
+
     elif slug == "bed":
-        top_m = (y_norm >= 0.35) & (y_norm < 0.65)
+        top_m = (y_norm >= 0.32) & (y_norm < 0.65)
         head_m = y_norm >= 0.65
-        base_m = y_norm < 0.35
-        c_base = tuple(int(c) for c in np.median(cols[base_m], axis=0)) if np.any(base_m) else (78, 56, 42)
-        c_mat = tuple(int(c) for c in np.median(cols[top_m], axis=0)) if np.any(top_m) else med_col
-        c_head = tuple(int(c) for c in np.median(cols[head_m], axis=0)) if np.any(head_m) else (120, 116, 110)
-        parts.append(FurniturePartMesh((0.0, -sy * 0.36, 0.0), (sx * 0.98, sy * 0.28, sz * 0.98), c_base, 0.46, 0.04))
-        parts.append(FurniturePartMesh((0.0, -sy * 0.12, 0.0), (sx * 0.92, sy * 0.24, sz * 0.94), c_mat, 0.92, 0.01))
-        if np.any(head_m):
-            hx = float(np.median(rel[head_m, 0]))
-            hz = float(np.median(rel[head_m, 2]))
-            if sx >= sz:
-                parts.append(FurniturePartMesh((hx, 0.0, 0.0), (0.14, sy, sz), c_head, 0.90, 0.01))
-            else:
-                parts.append(FurniturePartMesh((0.0, 0.0, hz), (sx, sy, 0.14), c_head, 0.90, 0.01))
+        base_m = y_norm < 0.32
+        c_base = _clamp_rgb(np.median(cols[base_m], axis=0)) if np.any(base_m) else (82, 58, 42)
+        c_mat = _clamp_rgb(np.median(cols[top_m], axis=0)) if np.any(top_m) else (228, 224, 216)
+        c_head = _clamp_rgb(np.median(cols[head_m], axis=0)) if np.any(head_m) else (112, 108, 102)
+
+        foot_h = 0.09
+        frame_h = sy * 0.22
+        mat_h = sy * 0.22
+        # 4 corner feet
+        for lx in (-sx * 0.44, sx * 0.44):
+            for lz in (-sz * 0.44, sz * 0.44):
+                parts.append(
+                    FurniturePartMesh((lx, -sy * 0.5 + foot_h * 0.5, lz), (0.07, foot_h, 0.07), _shade_rgb(c_base, 0.78), 0.44, 0.04, "wood")
+                )
+        # Wood platform frame
+        frame_y = -sy * 0.5 + foot_h + frame_h * 0.5
+        parts.append(
+            FurniturePartMesh((0.0, frame_y, 0.0), (sx * 0.98, frame_h, sz * 0.98), c_base, 0.42, 0.04, "wood")
+        )
+        # Mattress
+        mat_y = -sy * 0.5 + foot_h + frame_h + mat_h * 0.5
+        parts.append(
+            FurniturePartMesh((0.0, mat_y, 0.0), (sx * 0.92, mat_h, sz * 0.94), c_mat, 0.90, 0.01, "fabric")
+        )
+        # Headboard, folded duvet throw, and 2 plush pillows
+        hx = float(np.median(rel[head_m, 0])) if np.any(head_m) else -sx * 0.42
+        hz = float(np.median(rel[head_m, 2])) if np.any(head_m) else -sz * 0.42
+        if sx >= sz:
+            hsgn = -1.0 if hx <= 0.0 else 1.0
+            parts.append(
+                FurniturePartMesh((hsgn * (sx * 0.46), 0.0, 0.0), (0.14, sy, sz * 0.98), c_head, 0.88, 0.02, "fabric")
+            )
+            # Folded sage/linen duvet across foot of bed
+            parts.append(
+                FurniturePartMesh((-hsgn * sx * 0.20, mat_y + mat_h * 0.5 + 0.03, 0.0), (sx * 0.48, 0.07, sz * 0.96), (138, 152, 136), 0.92, 0.01, "fabric")
+            )
+            # Twin pillows near headboard
+            px_pil = hsgn * (sx * 0.28)
+            for psgn in (-0.25, 0.25):
+                parts.append(
+                    FurniturePartMesh((px_pil, mat_y + mat_h * 0.5 + 0.08, psgn * sz), (0.42, 0.16, sz * 0.38), (236, 232, 224), 0.92, 0.01, "fabric")
+                )
+        else:
+            hsgn = -1.0 if hz <= 0.0 else 1.0
+            parts.append(
+                FurniturePartMesh((0.0, 0.0, hsgn * (sz * 0.46)), (sx * 0.98, sy, 0.14), c_head, 0.88, 0.02, "fabric")
+            )
+            parts.append(
+                FurniturePartMesh((0.0, mat_y + mat_h * 0.5 + 0.03, -hsgn * sz * 0.20), (sx * 0.96, 0.07, sz * 0.48), (138, 152, 136), 0.92, 0.01, "fabric")
+            )
+            pz_pil = hsgn * (sz * 0.28)
+            for psgn in (-0.25, 0.25):
+                parts.append(
+                    FurniturePartMesh((psgn * sx, mat_y + mat_h * 0.5 + 0.08, pz_pil), (sx * 0.38, 0.16, 0.42), (236, 232, 224), 0.92, 0.01, "fabric")
+                )
+
+    elif slug == "wardrobe":
+        c_body = med_col
+        c_panel = _shade_rgb(med_col, 0.94)
+        c_pull = (196, 166, 96)
+        toe_h = 0.08
+        body_h = max(0.50, sy - toe_h)
+        parts.append(FurniturePartMesh((0.0, -sy * 0.5 + toe_h * 0.5, 0.0), (sx * 0.94, toe_h, sz * 0.92), _shade_rgb(c_body, 0.65), 0.55, 0.04, "lacquer"))
+        parts.append(FurniturePartMesh((0.0, -sy * 0.5 + toe_h + body_h * 0.5, 0.0), (sx, body_h, sz * 0.96), c_body, 0.38, 0.04, "lacquer"))
+        # Tall door reliefs & long brushed-brass pulls
+        n_doors = max(2, min(4, int(round(max(sx, sz) / 0.68))))
+        if sx >= sz:
+            dw = (sx * 0.94) / n_doors
+            for di in range(n_doors):
+                dx = -sx * 0.47 + (di + 0.5) * dw
+                for sgn in (-1.0, 1.0):
+                    parts.append(FurniturePartMesh((dx, toe_h * 0.5, sgn * (sz * 0.485)), (dw * 0.90, body_h * 0.94, 0.02), c_panel, 0.36, 0.04, "lacquer"))
+                    parts.append(FurniturePartMesh((dx + dw * 0.34, toe_h * 0.5, sgn * (sz * 0.50)), (0.022, body_h * 0.58, 0.022), c_pull, 0.24, 0.86, "metal"))
+        else:
+            dw = (sz * 0.94) / n_doors
+            for di in range(n_doors):
+                dz = -sz * 0.47 + (di + 0.5) * dw
+                for sgn in (-1.0, 1.0):
+                    parts.append(FurniturePartMesh((sgn * (sx * 0.485), toe_h * 0.5, dz), (0.02, body_h * 0.94, dw * 0.90), c_panel, 0.36, 0.04, "lacquer"))
+                    parts.append(FurniturePartMesh((sgn * (sx * 0.50), toe_h * 0.5, dz + dw * 0.34), (0.022, body_h * 0.58, 0.022), c_pull, 0.24, 0.86, "metal"))
+
+    elif slug == "console":
+        c_body = med_col
+        c_door = _shade_rgb(med_col, 1.14)
+        c_leg = (182, 152, 86)
+        leg_h = min(0.14, sy * 0.22)
+        body_h = max(0.20, sy - leg_h)
+        for lx in (-sx * 0.38, sx * 0.38):
+            for lz in (-sz * 0.42, sz * 0.42):
+                parts.append(FurniturePartMesh((lx, -sy * 0.5 + leg_h * 0.5, lz), (0.045, leg_h, 0.045), c_leg, 0.26, 0.82, "metal"))
+        body_y = -sy * 0.5 + leg_h + body_h * 0.5
+        parts.append(FurniturePartMesh((0.0, body_y, 0.0), (sx, body_h, sz), c_body, 0.40, 0.04, "wood"))
+        # Twin front door panels
+        if sz >= sx:
+            for k in (-0.24, 0.24):
+                for sgn in (-1.0, 1.0):
+                    parts.append(FurniturePartMesh((sgn * (sx * 0.505), body_y, k * sz), (0.018, body_h * 0.78, sz * 0.42), c_door, 0.42, 0.04, "wood"))
+        else:
+            for k in (-0.24, 0.24):
+                for sgn in (-1.0, 1.0):
+                    parts.append(FurniturePartMesh((k * sx, body_y, sgn * (sz * 0.505)), (sx * 0.42, body_h * 0.78, 0.018), c_door, 0.42, 0.04, "wood"))
+
+    elif slug == "nightstand":
+        c_wood = med_col
+        c_pull = (194, 162, 92)
+        leg_h = min(0.14, sy * 0.22)
+        body_h = max(0.20, sy * 0.52)
+        for lx in (-sx * 0.38, sx * 0.38):
+            for lz in (-sz * 0.38, sz * 0.38):
+                parts.append(FurniturePartMesh((lx, -sy * 0.5 + leg_h * 0.5, lz), (0.04, leg_h, 0.04), _shade_rgb(c_wood, 0.82), 0.44, 0.04, "wood"))
+        body_y = -sy * 0.5 + leg_h + body_h * 0.5
+        parts.append(FurniturePartMesh((0.0, body_y, 0.0), (sx * 0.94, body_h, sz * 0.94), c_wood, 0.42, 0.04, "wood"))
+        parts.append(FurniturePartMesh((0.0, body_y + body_h * 0.5 + 0.015, 0.0), (sx, 0.032, sz), _shade_rgb(c_wood, 1.06), 0.38, 0.04, "wood"))
+        parts.append(FurniturePartMesh((sx * 0.48, body_y + body_h * 0.14, 0.0), (0.022, 0.025, sz * 0.30), c_pull, 0.24, 0.85, "metal"))
+
+    elif slug == "appliance":
+        c_steel = (198, 202, 206) if max(med_col) < 160 else med_col
+        c_handle = (74, 78, 82)
+        parts.append(FurniturePartMesh((0.0, 0.0, 0.0), (sx, sy, sz * 0.96), c_steel, 0.26, 0.82, "metal"))
+        # French-door handles on front face
+        for sgn in (-1.0, 1.0):
+            parts.append(FurniturePartMesh((sgn * sx * 0.12, sy * 0.10, sz * 0.49), (0.032, sy * 0.34, 0.035), c_handle, 0.28, 0.85, "metal"))
     else:
-        parts.append(FurniturePartMesh((0.0, 0.0, 0.0), (sx, sy, sz), med_col, 0.56, 0.08))
+        parts.append(FurniturePartMesh((0.0, 0.0, 0.0), (sx, sy, sz), med_col, 0.56, 0.06, "wood"))
 
     return parts
 
@@ -761,21 +1183,25 @@ def _detect_furniture_clusters(
     is_rgbd: bool,
 ) -> list[FurnitureGeometry]:
     """Cluster elevated interior points above Y = 0.05 m into semantic furniture objects."""
-    if not is_rgbd or cloud.points.shape[0] < 300:
+    min_cloud_pts = 300 if is_rgbd else 800
+    if cloud.points.shape[0] < min_cloud_pts:
         return []
 
     pts = cloud.points
     cols = cloud.colors
     # Strictly inside height band above floor & below ceiling
-    h_mask = (pts[:, 1] >= 0.06) & (pts[:, 1] <= ceiling_height_m - 0.12)
+    h_lo = 0.06 if is_rgbd else 0.14
+    h_hi = ceiling_height_m - (0.12 if is_rgbd else 0.30)
+    h_mask = (pts[:, 1] >= h_lo) & (pts[:, 1] <= h_hi)
     pts_h = pts[h_mask]
     cols_h = cols[h_mask]
     if pts_h.shape[0] < 100:
         return []
 
-    # Exclude wall face points themselves (within 0.065 m of any wall plane)
+    # Exclude wall face points themselves (wider margin in noisy rgb_only mode)
     wd = _distance_to_walls_xz(pts_h[:, [0, 2]], walls)
-    int_mask = wd >= 0.065
+    wall_margin = 0.065 if is_rgbd else 0.28
+    int_mask = wd >= wall_margin
     # Also ensure strictly inside floor polygon
     inside = np.array([_point_in_poly_xz_single(float(p[0]), float(p[2]), floor_poly) for p in pts_h[int_mask]], dtype=bool)
     f_pts = pts_h[int_mask][inside]
@@ -784,12 +1210,12 @@ def _detect_furniture_clusters(
     if f_pts.shape[0] < 60:
         return []
 
-    # Build 2D occupancy grid in XZ (cell 0.075 m)
+    # Build 2D occupancy grid in XZ (0.055 m cell without closing keeps 14-15 cm gaps separated)
     xs = [p[0] for p in floor_poly]
     zs = [p[1] for p in floor_poly]
     x0, x1 = min(xs), max(xs)
     z0, z1 = min(zs), max(zs)
-    cell = 0.075
+    cell = 0.055 if is_rgbd else 0.09
     gw = max(8, int(math.ceil((x1 - x0) / cell)))
     gh = max(8, int(math.ceil((z1 - z0) / cell)))
     counts = np.zeros((gh, gw), dtype=np.int32)
@@ -797,20 +1223,22 @@ def _detect_furniture_clusters(
     iz = np.clip(((f_pts[:, 2] - z0) / cell).astype(np.int32), 0, gh - 1)
     np.add.at(counts, (iz, ix), 1)
 
-    # Filter sparse single-point spray while keeping real furniture solid
-    occ = counts >= 3
-    occ = ndimage.binary_closing(occ, iterations=1)
+    # Filter sparse single-point spray; fill interior holes without bridging adjacent furniture
+    occ = counts >= (2 if is_rgbd else 5)
+    occ = ndimage.binary_fill_holes(occ)
     labeled, n_comp = ndimage.label(occ)
     if n_comp == 0:
         return []
 
     point_labels = labeled[iz, ix]
     results: list[FurnitureGeometry] = []
-    clusters: list[tuple[float, np.ndarray, np.ndarray, float]] = []
+    clusters: list[tuple[float, np.ndarray, np.ndarray, float, np.ndarray, np.ndarray]] = []
+    min_cluster_pts = 45 if is_rgbd else 160
+    min_dim = 0.22 if is_rgbd else 0.35
     for cid in range(1, n_comp + 1):
         cm = point_labels == cid
         cnt = int(np.count_nonzero(cm))
-        if cnt < 45:
+        if cnt < min_cluster_pts:
             continue
         c_pts = f_pts[cm]
         c_cols = f_cols[cm]
@@ -820,15 +1248,16 @@ def _detect_furniture_clusters(
         min_wd = float(np.min(f_wd[cm]))
         # Handle single-sided tall front-face clusters (e.g. flush floor-to-ceiling wardrobes)
         is_thin_flush = (
-            min(float(dims[0]), float(dims[2])) < 0.22
+            is_rgbd
+            and min(float(dims[0]), float(dims[2])) < 0.22
             and max(float(dims[0]), float(dims[2])) >= 0.90
             and float(dims[1]) >= 1.40
             and 0.20 <= min_wd <= 0.85
         )
         if not is_thin_flush:
-            if dims[0] < 0.22 or dims[2] < 0.22 or dims[1] < 0.22:
+            if dims[0] < min_dim or dims[2] < min_dim or dims[1] < min_dim:
                 continue
-            if dims[0] * dims[2] < 0.08:
+            if dims[0] * dims[2] < (0.08 if is_rgbd else 0.22):
                 continue
         else:
             # Extend flat front face back toward nearest wall so OBB represents actual cabinet volume
@@ -857,14 +1286,21 @@ def _detect_furniture_clusters(
                 min_wd = 0.05
             else:
                 continue
+        # Reject implausibly huge noise blobs spanning > 45% of room area in rgb_only mode
+        if not is_rgbd:
+            room_bbox_area = max((x1 - x0) * (z1 - z0), 1.0)
+            if float(dims[0] * dims[2]) > 0.45 * room_bbox_area:
+                continue
         vol = float(dims[0] * dims[1] * dims[2])
         clusters.append((vol, c_pts, c_cols, min_wd, p_min.copy(), p_max.copy()))
 
-    # Keep up to 10 largest meaningful furniture clusters
+    # Keep up to 10 largest meaningful furniture clusters (4 max in rgb_only)
     clusters.sort(key=lambda item: item[0], reverse=True)
-    for idx, (_, c_pts, c_cols, min_wd, p_min, p_max) in enumerate(clusters[:10]):
-        # Anchor floor-standing furniture bottom cleanly to Y=0.0 if within 16 cm of floor
-        min_y = 0.0 if float(p_min[1]) <= 0.18 else float(p_min[1])
+    max_items = 10 if is_rgbd else 4
+    for idx, (_, c_pts, c_cols, min_wd, p_min, p_max) in enumerate(clusters[:max_items]):
+        # Anchor floor-standing furniture cleanly to Y=0.0 (tabletops/beds/nightstands have sparse low leg points)
+        raw_min_y = float(np.min(c_pts[:, 1]))
+        min_y = 0.0 if (float(p_min[1]) <= 0.50 or raw_min_y <= 0.22) else float(p_min[1])
         max_y = float(p_max[1])
         sx = max(0.20, float(p_max[0] - p_min[0]))
         sy = max(0.20, max_y - min_y)
@@ -877,7 +1313,7 @@ def _detect_furniture_clusters(
         obj_id = f"furniture_{slug}_{idx}"
         med_col = tuple(int(np.clip(c, 25, 245)) for c in np.median(c_cols, axis=0))
         parts = _build_multipart_furniture(c_pts, c_cols, (cx, cy, cz), (sx, sy, sz), slug)
-        conf = float(np.clip(0.72 + min(c_pts.shape[0] / 3500.0, 0.25), 0.72, 0.97))
+        conf = float(np.clip((0.72 if is_rgbd else 0.56) + min(c_pts.shape[0] / 3500.0, 0.25), 0.55, 0.97))
 
         results.append(
             FurnitureGeometry(
@@ -1004,12 +1440,24 @@ def extract_room_architecture(
     floor_poly = [(round(x - cx_shift, 4), round(z - cz_shift, 4)) for x, z in raw_poly]
     floor_poly = ensure_inward_winding(floor_poly)
 
+    # Keep rgb_only camera centers inside the fitted room interior so every wall projects cleanly
+    if not is_rgbd and floor_poly:
+        fxs = [p[0] for p in floor_poly]
+        fzs = [p[1] for p in floor_poly]
+        x_lo, x_hi = min(fxs) + 0.18, max(fxs) - 0.18
+        z_lo, z_hi = min(fzs) + 0.18, max(fzs) - 0.18
+        if x_lo < x_hi and z_lo < z_hi:
+            for f in frames:
+                f.pose_c2w[0, 3] = float(np.clip(f.pose_c2w[0, 3], x_lo, x_hi))
+                f.pose_c2w[1, 3] = float(np.clip(f.pose_c2w[1, 3], 0.45, max(0.85, ceiling_height_m - 0.35)))
+                f.pose_c2w[2, 3] = float(np.clip(f.pose_c2w[2, 3], z_lo, z_hi))
+
     # Commit transformed cloud coordinates
     cloud.points = pts.astype(np.float32)
     cloud.normals = nrms.astype(np.float32)
 
     walls = build_walls_from_polygon(floor_poly, ceiling_height_m)
-    openings = _detect_openings_on_walls(walls, frames, ceiling_height_m)
+    openings = _detect_openings_on_walls(walls, frames, ceiling_height_m, is_rgbd=is_rgbd)
     furniture = _detect_furniture_clusters(cloud, floor_poly, walls, ceiling_height_m, is_rgbd=is_rgbd)
 
     mean_residual_cm = round(float((floor_res + ceil_res + wall_res) / 3.0 * 100.0), 3)

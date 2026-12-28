@@ -74,10 +74,27 @@ def test_glb_structure_nodes_pbr_and_no_nans(lidar_runs: dict[str, tuple[dict[st
         assert png_bytes[:8] == b"\x89PNG\r\n\x1a\n"
 
         disk_floor = np.asarray(Image.open(art_dir / "textures" / "floor_basecolor.png"))
+        assert disk_floor.shape == (1024, 1024, 3), f"{ds_id} expected 1024x1024 floor texture, got {disk_floor.shape}"
         assert disk_floor.std() > 8.0, f"{ds_id} floor texture appears flat"
         disk_norm = np.asarray(Image.open(art_dir / "textures" / "floor_normal.png"))
         assert disk_norm.shape == disk_floor.shape
         assert disk_norm[:, :, 2].mean() > 180.0
+
+        # Verify 3D dollhouse wall top-caps, multi-part 3D openings, and textured PBR furniture
+        for wi in range(wall_count):
+            assert f"trim_wall_cap_{wi}" in node_names, f"{ds_id} missing 3D wall top-cap trim_wall_cap_{wi}"
+        node_by_name = {n["name"]: n for n in gltf["nodes"]}
+        for op in res["measurements"]["openings"]:
+            op_node = node_by_name[op["opening_id"]]
+            op_prims = gltf["meshes"][op_node["mesh"]]["primitives"]
+            assert len(op_prims) >= 5, f"{ds_id} {op['opening_id']} should be a 3D multi-part assembly, got {len(op_prims)} prims"
+        for furn in res["measurements"]["furniture"]:
+            f_node = node_by_name[furn["object_id"]]
+            f_prims = gltf["meshes"][f_node["mesh"]]["primitives"]
+            assert len(f_prims) >= 2, f"{ds_id} {furn['object_id']} should be multi-part furniture"
+            mat0 = gltf["materials"][f_prims[0]["material"]]
+            assert "baseColorTexture" in mat0["pbrMetallicRoughness"], f"{ds_id} {furn['object_id']} missing procedural PBR texture"
+            assert "normalTexture" in mat0, f"{ds_id} {furn['object_id']} missing procedural normal map"
 
         # Verify trimesh loads cleanly with finite vertices
         loaded = trimesh.load(glb_path, force="scene")

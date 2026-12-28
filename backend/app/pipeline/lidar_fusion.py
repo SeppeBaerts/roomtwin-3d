@@ -216,7 +216,7 @@ def remove_statistical_outliers(
     mad = float(np.median(np.abs(mean_d - med))) * 1.4826
     std = float(np.std(mean_d))
     spread = max(mad, std * 0.5, 1e-3)
-    threshold = med + std_ratio * spread
+    threshold = max(med + std_ratio * spread, 0.075)
     keep = mean_d <= threshold
     if np.count_nonzero(keep) < max(200, int(0.4 * n)):
         return cloud
