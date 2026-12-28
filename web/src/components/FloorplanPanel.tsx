@@ -1,11 +1,11 @@
 import { useEffect, useRef, useState, type MouseEvent } from 'react';
 import type { RoomMeasurements, UnitSystem, Vec2 } from '../types/contracts';
 import {
+  computeFloorplanLabelLayout,
   getFloorplanFurnitureLabel,
   getFloorplanVerticalWallOffsetM,
   isPointInPolygonXZ,
   polygonBoundsXZ,
-  shouldShowFloorplanLabel,
 } from '../utils/geometry';
 import { formatArea, formatLength } from '../utils/units';
 import { MinusIcon, PlusIcon, ResetIcon } from './Icons';
@@ -198,17 +198,8 @@ export function FloorplanPanel({
               const [wx, , wz] = item.dimensions_xyz;
               const deg = (item.yaw_rad * 180) / Math.PI;
               const isSelected = selectedEntity === item.mesh_node_name;
-              const showLabel = shouldShowFloorplanLabel(wx, wz, pxPerMeter, 28, 14);
               const shortLabel = getFloorplanFurnitureLabel(item);
-              const maxFontForWidth = (wx * 0.9) / Math.max(1, shortLabel.length * 0.56);
-              const maxFontForHeight = wz * 0.42;
-              const baseFont = Math.min(0.16, Math.max(0.085, Math.min(wx, wz) * 0.25));
-              const fontSize = Math.min(baseFont, maxFontForWidth, maxFontForHeight);
-              const fitsCleanly =
-                showLabel &&
-                shortLabel.length > 0 &&
-                fontSize >= 0.068 &&
-                shortLabel.length * fontSize * 0.56 <= wx * 0.96;
+              const labelLayout = computeFloorplanLabelLayout(wx, wz, shortLabel, pxPerMeter);
               return (
                 <g
                   key={item.object_id}
@@ -230,13 +221,14 @@ export function FloorplanPanel({
                     stroke={isSelected ? '#1c1b19' : '#c9c3b8'}
                     strokeWidth={0.035}
                   />
-                  {fitsCleanly ? (
+                  {labelLayout.show ? (
                     <text
                       x={0}
-                      y={fontSize * 0.34}
+                      y={labelLayout.fontSize * 0.34}
                       textAnchor="middle"
+                      transform={labelLayout.rotated ? 'rotate(-90)' : undefined}
                       fill="#57534d"
-                      fontSize={fontSize}
+                      fontSize={labelLayout.fontSize}
                       fontWeight={500}
                       fontFamily="ui-sans-serif, system-ui, -apple-system, sans-serif"
                     >

@@ -5,6 +5,7 @@ import {
   clampProjectedLabel,
   computeCapturePhases,
   computeContainedVerticalFovDeg,
+  computeFloorplanLabelLayout,
   computeFocusCameraPosition,
   computeHeroFpvViewpoints,
   computeLocalMeasurement,
@@ -24,6 +25,7 @@ import {
   parsePoseC2W,
   polygonBoundsXZ,
   segmentIntersectsAABB,
+  shouldShowFloatingWallLabels,
   shouldShowFloorplanLabel,
 } from '../utils/geometry';
 
@@ -503,5 +505,31 @@ describe('3D geometry and camera math utilities', () => {
     const p12 = computeCapturePhases(12);
     expect(p12.map((p) => p.complete)).toEqual([true, true, true, true]);
     expect(p12.every((p) => !p.active)).toBe(true);
+  });
+
+  it('auto-hides floating wall labels in Walkthrough (fpv), Photo, and Topdown while keeping them in Dollhouse', () => {
+    expect(shouldShowFloatingWallLabels('fpv', true, false)).toBe(false);
+    expect(shouldShowFloatingWallLabels('photo', true, false)).toBe(false);
+    expect(shouldShowFloatingWallLabels('topdown', true, false)).toBe(false);
+    expect(shouldShowFloatingWallLabels('dollhouse', true, false)).toBe(true);
+    expect(shouldShowFloatingWallLabels('dollhouse', false, false)).toBe(false);
+    expect(shouldShowFloatingWallLabels('dollhouse', true, true)).toBe(false);
+  });
+
+  it('rotates labels -90 deg for tall narrow floorplan furniture boxes (such as Media Console)', () => {
+    // 0.42m x 1.60m at 50 px/m = 21px x 80px (height > width * 1.35, w >= 14, h >= 34)
+    const consoleLayout = computeFloorplanLabelLayout(0.42, 1.6, 'Console', 50);
+    expect(consoleLayout.show).toBe(true);
+    expect(consoleLayout.rotated).toBe(true);
+    expect(consoleLayout.fontSize).toBeGreaterThanOrEqual(0.068);
+
+    // Wide sofa stays horizontal
+    const sofaLayout = computeFloorplanLabelLayout(2.4, 0.95, 'Sofa', 50);
+    expect(sofaLayout.show).toBe(true);
+    expect(sofaLayout.rotated).toBe(false);
+
+    // Tiny sliver (<14px wide) stays hidden
+    const tinyLayout = computeFloorplanLabelLayout(0.2, 0.9, 'Console', 50);
+    expect(tinyLayout.show).toBe(false);
   });
 });

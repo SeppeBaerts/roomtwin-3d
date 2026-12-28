@@ -12,6 +12,16 @@ interface ArHandoffDialogProps {
   sceneViewerHref: string | null;
 }
 
+export function isLoopbackUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    const host = parsed.hostname.toLowerCase();
+    return host === 'localhost' || host === '127.0.0.1' || host === '[::1]' || host === '::1';
+  } catch {
+    return false;
+  }
+}
+
 export function ArHandoffDialog({
   open,
   onClose,
@@ -24,6 +34,7 @@ export function ArHandoffDialog({
   const dialogRef = useRef<HTMLDialogElement>(null);
 
   const qr = useMemo(() => generateQrCode(roomUrl), [roomUrl]);
+  const loopback = useMemo(() => isLoopbackUrl(roomUrl), [roomUrl]);
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -129,6 +140,12 @@ export function ArHandoffDialog({
         <p className="ar-qr-url mono-muted" title={roomUrl}>
           {roomUrl}
         </p>
+
+        {loopback ? (
+          <p className="ar-qr-loopback-note">
+            Localhost URL detected -- open via your LAN IP or deployed URL to scan from a phone.
+          </p>
+        ) : null}
 
         <div className="ar-handoff-actions">
           {usdzHref ? (
