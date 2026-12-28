@@ -44,6 +44,7 @@ LOCKED_DATASET_IDS: Final[tuple[str, ...]] = (
     "modern_living_room",
     "l_shaped_kitchen",
     "master_bedroom",
+    "corner_sunlit_studio",
 )
 
 MIN_FRAMES: Final[int] = 3

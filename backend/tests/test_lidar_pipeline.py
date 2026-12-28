@@ -65,16 +65,22 @@ def test_lidar_accuracy_all_three_rooms(
         )
         assert len(m["light_portals"]) >= 1
 
-        # Exact opening wall placement & type verification (Loop 1 regression)
+        # Exact opening wall placement & type verification (Loop 1 & Loop 6 regression)
         expected_openings = {
             "modern_living_room": {("window", "wall_2"), ("door", "wall_0")},
             "l_shaped_kitchen": {("window", "wall_2"), ("door", "wall_4")},
             "master_bedroom": {("window", "wall_2"), ("door", "wall_0")},
+            "corner_sunlit_studio": {("window", "wall_1"), ("window", "wall_2"), ("door", "wall_0")},
         }
         got_openings = {(op["opening_type"], op["wall_id"]) for op in m["openings"]}
         assert got_openings == expected_openings[ds_id], (
             f"{ds_id} openings mismatch: got {got_openings}, expected {expected_openings[ds_id]}"
         )
+        if ds_id == "corner_sunlit_studio":
+            assert wall_mae_cm < 0.5, f"corner_sunlit_studio wall MAE {wall_mae_cm:.3f} cm >= 0.5 cm"
+            assert len(m["light_portals"]) == 2, (
+                f"Expected 2 light portals for corner_sunlit_studio, got {len(m['light_portals'])}"
+            )
         if ds_id == "l_shaped_kitchen":
             assert any(f["label"] == "Dining Table" for f in m["furniture"]), (
                 f"Expected Dining Table in kitchen, got {[f['label'] for f in m['furniture']]}"

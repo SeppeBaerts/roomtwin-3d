@@ -2,8 +2,9 @@
 
 Generates 12 perspective 640x480 RGB JPEG frames, exact metric 16-bit PNG depth maps
 (depth_scale_m_per_unit = 0.001), 8-bit confidence PNGs, manifest.json (validated
-against contracts/capture_bundle.schema.json), and ground_truth.json for all three
-locked rooms: modern_living_room, l_shaped_kitchen, and master_bedroom.
+against contracts/capture_bundle.schema.json), and ground_truth.json for all four
+locked rooms: modern_living_room, l_shaped_kitchen, master_bedroom, and
+corner_sunlit_studio.
 """
 
 from __future__ import annotations
@@ -129,6 +130,25 @@ def _shade_material(
         rgb[:, 1] = np.clip(0.28 * tone, 0.0, 1.0)
         rgb[:, 2] = np.clip(0.18 * tone, 0.0, 1.0)
         return rgb, 0.38
+
+    if mat == "honey_walnut_plank":
+        plank_w = 0.17
+        plank_l = 1.10
+        row = np.floor(wx / plank_w)
+        stagger = np.mod(row * 0.41, 1.0) * plank_l
+        col = np.floor((wz + stagger) / plank_l)
+        local_u = np.mod(wx, plank_w) / plank_w
+        local_v = np.mod(wz + stagger, plank_l) / plank_l
+        seed = _hash2(row, col)
+        grain = 0.5 + 0.5 * np.sin((local_u * 24.0 + _fbm(wx * 2.5, wz * 0.8) * 4.6) * math.pi)
+        fine = _smooth_noise(wx * 22.0, wz * 5.5)
+        tone = 0.82 + 0.22 * seed + 0.10 * (grain - 0.5) + 0.05 * (fine - 0.5)
+        seam = ((local_u < 0.030) | (local_u > 0.970) | (local_v < 0.009) | (local_v > 0.991)).astype(np.float32)
+        tone *= 1.0 - 0.40 * seam
+        rgb[:, 0] = np.clip(0.58 * tone, 0.0, 1.0)
+        rgb[:, 1] = np.clip(0.40 * tone, 0.0, 1.0)
+        rgb[:, 2] = np.clip(0.24 * tone, 0.0, 1.0)
+        return rgb, 0.40
 
     if mat == "travertine_tile":
         tile = 0.60
@@ -389,6 +409,18 @@ def _shade_wall_art(u_loc: np.ndarray, v_loc: np.ndarray, palette: str) -> np.nd
         r = np.where(ridge2, 0.22, r)
         g = np.where(ridge2, 0.31, g)
         b = np.where(ridge2, 0.36, b)
+    elif palette == "botanical_sage":
+        r = np.full(n, 0.92, dtype=np.float32)
+        g = np.full(n, 0.91, dtype=np.float32)
+        b = np.full(n, 0.87, dtype=np.float32)
+        stem = (np.abs(u_loc - (0.50 + 0.04 * np.sin(v_loc * 4.5))) < 0.012) & (v_loc > 0.16) & (v_loc < 0.80)
+        leaf_1 = (((u_loc - 0.39) * 1.4) ** 2 + ((v_loc - 0.42) * 0.9) ** 2) < 0.022
+        leaf_2 = (((u_loc - 0.61) * 1.4) ** 2 + ((v_loc - 0.56) * 0.9) ** 2) < 0.020
+        leaf_3 = (((u_loc - 0.43) * 1.5) ** 2 + ((v_loc - 0.68) * 1.0) ** 2) < 0.016
+        leaves = leaf_1 | leaf_2 | leaf_3
+        r = np.where(leaves, 0.38, np.where(stem, 0.27, r))
+        g = np.where(leaves, 0.50, np.where(stem, 0.36, g))
+        b = np.where(leaves, 0.40, np.where(stem, 0.28, b))
     else:
         r = np.full(n, 0.89, dtype=np.float32)
         g = np.full(n, 0.86, dtype=np.float32)
@@ -715,54 +747,96 @@ def render_frame(
             emissive[idx_b] = 0.85
 
     # Physically-inspired multi-light interior shading
-    # Primary daylight portal light from first window
+    # Daylight portal light(s) from detected window(s)
     win_ops = [op for op in spec.openings if op.opening_type == "window"]
-    if win_ops:
-        wop = win_ops[0]
-        (x1, z1), _, _, tx, tz, nx, nz = wall_meta[wop.wall_index]
-        mid_u = wop.offset_along_wall_m + wop.width_m * 0.5
-        mid_v = wop.sill_height_m + wop.height_m * 0.5
-        lx = x1 + tx * mid_u + nx * 0.25
-        ly = mid_v
-        lz = z1 + tz * mid_u + nz * 0.25
+    if len(win_ops) > 1:
+        key_term = np.zeros(n_rays, dtype=np.float32)
+        spec_term = np.zeros(n_rays, dtype=np.float32)
+        per_w = 0.84 / float(len(win_ops))
+        vx = ox - hit_x
+        vy = oy - hit_y
+        vz = oz - hit_z
+        vlen = np.maximum(np.sqrt(vx * vx + vy * vy + vz * vz), 1e-4)
+        shininess = np.clip((1.0 - roughness) * 28.0 + 4.0, 4.0, 32.0)
+        for wop in win_ops:
+            (x1, z1), _, _, tx, tz, nx, nz = wall_meta[wop.wall_index]
+            mid_u = wop.offset_along_wall_m + wop.width_m * 0.5
+            mid_v = wop.sill_height_m + wop.height_m * 0.5
+            lx = x1 + tx * mid_u + nx * 0.25
+            ly = mid_v
+            lz = z1 + tz * mid_u + nz * 0.25
+            vlx = lx - hit_x
+            vly = ly - hit_y
+            vlz = lz - hit_z
+            ldist2 = np.maximum(vlx * vlx + vly * vly + vlz * vlz, 0.35)
+            ldist = np.sqrt(ldist2)
+            vlx /= ldist
+            vly /= ldist
+            vlz /= ldist
+            ndotl_k = np.maximum(hit_nx * vlx + hit_ny * vly + hit_nz * vlz, 0.0)
+            atten_k = 1.0 / (1.0 + 0.065 * ldist2)
+            key_term += ndotl_k * atten_k * per_w
+            hx_v = vx / vlen + vlx
+            hy_v = vy / vlen + vly
+            hz_v = vz / vlen + vlz
+            hlen = np.maximum(np.sqrt(hx_v * hx_v + hy_v * hy_v + hz_v * hz_v), 1e-4)
+            ndoth = np.maximum((hit_nx * hx_v + hit_ny * hy_v + hit_nz * hz_v) / hlen, 0.0)
+            spec_term += np.power(ndoth, shininess) * (1.0 - roughness) * (0.18 / len(win_ops)) * atten_k
+        fx_l, fy_l, fz_l = 0.0, ceil_h - 0.22, 0.0
+        vfx = fx_l - hit_x
+        vfy = fy_l - hit_y
+        vfz = fz_l - hit_z
+        fdist2 = np.maximum(vfx * vfx + vfy * vfy + vfz * vfz, 0.40)
+        fdist = np.sqrt(fdist2)
+        ndotl_fill = np.maximum((hit_nx * vfx + hit_ny * vfy + hit_nz * vfz) / fdist, 0.0)
+        fill_term = ndotl_fill * (1.0 / (1.0 + 0.08 * fdist2)) * 0.46
     else:
-        lx, ly, lz = 0.0, ceil_h - 0.35, 0.0
+        if win_ops:
+            wop = win_ops[0]
+            (x1, z1), _, _, tx, tz, nx, nz = wall_meta[wop.wall_index]
+            mid_u = wop.offset_along_wall_m + wop.width_m * 0.5
+            mid_v = wop.sill_height_m + wop.height_m * 0.5
+            lx = x1 + tx * mid_u + nx * 0.25
+            ly = mid_v
+            lz = z1 + tz * mid_u + nz * 0.25
+        else:
+            lx, ly, lz = 0.0, ceil_h - 0.35, 0.0
 
-    # Key light (window daylight, cool-neutral 5400K)
-    vlx = lx - hit_x
-    vly = ly - hit_y
-    vlz = lz - hit_z
-    ldist2 = np.maximum(vlx * vlx + vly * vly + vlz * vlz, 0.35)
-    ldist = np.sqrt(ldist2)
-    vlx /= ldist
-    vly /= ldist
-    vlz /= ldist
-    ndotl_key = np.maximum(hit_nx * vlx + hit_ny * vly + hit_nz * vlz, 0.0)
-    atten_key = 1.0 / (1.0 + 0.065 * ldist2)
-    key_term = ndotl_key * atten_key * 0.72
+        # Key light (window daylight, cool-neutral 5400K)
+        vlx = lx - hit_x
+        vly = ly - hit_y
+        vlz = lz - hit_z
+        ldist2 = np.maximum(vlx * vlx + vly * vly + vlz * vlz, 0.35)
+        ldist = np.sqrt(ldist2)
+        vlx /= ldist
+        vly /= ldist
+        vlz /= ldist
+        ndotl_key = np.maximum(hit_nx * vlx + hit_ny * vly + hit_nz * vlz, 0.0)
+        atten_key = 1.0 / (1.0 + 0.065 * ldist2)
+        key_term = ndotl_key * atten_key * 0.72
 
-    # Warm overhead center fill light (3400K)
-    fx_l, fy_l, fz_l = 0.0, ceil_h - 0.22, 0.0
-    vfx = fx_l - hit_x
-    vfy = fy_l - hit_y
-    vfz = fz_l - hit_z
-    fdist2 = np.maximum(vfx * vfx + vfy * vfy + vfz * vfz, 0.40)
-    fdist = np.sqrt(fdist2)
-    ndotl_fill = np.maximum((hit_nx * vfx + hit_ny * vfy + hit_nz * vfz) / fdist, 0.0)
-    fill_term = ndotl_fill * (1.0 / (1.0 + 0.08 * fdist2)) * 0.46
+        # Warm overhead center fill light (3400K)
+        fx_l, fy_l, fz_l = 0.0, ceil_h - 0.22, 0.0
+        vfx = fx_l - hit_x
+        vfy = fy_l - hit_y
+        vfz = fz_l - hit_z
+        fdist2 = np.maximum(vfx * vfx + vfy * vfy + vfz * vfz, 0.40)
+        fdist = np.sqrt(fdist2)
+        ndotl_fill = np.maximum((hit_nx * vfx + hit_ny * vfy + hit_nz * vfz) / fdist, 0.0)
+        fill_term = ndotl_fill * (1.0 / (1.0 + 0.08 * fdist2)) * 0.46
 
-    # Soft specular sheen from key light
-    vx = ox - hit_x
-    vy = oy - hit_y
-    vz = oz - hit_z
-    vlen = np.maximum(np.sqrt(vx * vx + vy * vy + vz * vz), 1e-4)
-    hx_v = vx / vlen + vlx
-    hy_v = vy / vlen + vly
-    hz_v = vz / vlen + vlz
-    hlen = np.maximum(np.sqrt(hx_v * hx_v + hy_v * hy_v + hz_v * hz_v), 1e-4)
-    ndoth = np.maximum((hit_nx * hx_v + hit_ny * hy_v + hit_nz * hz_v) / hlen, 0.0)
-    shininess = np.clip((1.0 - roughness) * 28.0 + 4.0, 4.0, 32.0)
-    spec_term = np.power(ndoth, shininess) * (1.0 - roughness) * 0.22 * atten_key
+        # Soft specular sheen from key light
+        vx = ox - hit_x
+        vy = oy - hit_y
+        vz = oz - hit_z
+        vlen = np.maximum(np.sqrt(vx * vx + vy * vy + vz * vz), 1e-4)
+        hx_v = vx / vlen + vlx
+        hy_v = vy / vlen + vly
+        hz_v = vz / vlen + vlz
+        hlen = np.maximum(np.sqrt(hx_v * hx_v + hy_v * hy_v + hz_v * hz_v), 1e-4)
+        ndoth = np.maximum((hit_nx * hx_v + hit_ny * hy_v + hit_nz * hz_v) / hlen, 0.0)
+        shininess = np.clip((1.0 - roughness) * 28.0 + 4.0, 4.0, 32.0)
+        spec_term = np.power(ndoth, shininess) * (1.0 - roughness) * 0.22 * atten_key
 
     # Hemisphere ambient bounce (warm floor bounce, cool ceiling bounce)
     hemi = 0.5 + 0.5 * hit_ny
@@ -1014,7 +1088,7 @@ def generate_dataset(
 
 
 def ensure_all_datasets(output_root: Path | None = None, force: bool = False) -> dict[str, Path]:
-    """Ensure all three locked synthetic benchmark datasets exist on disk."""
+    """Ensure all four locked synthetic benchmark datasets exist on disk."""
     paths: dict[str, Path] = {}
     for dataset_id in ALL_ROOM_SPECS:
         paths[dataset_id] = generate_dataset(dataset_id, output_root=output_root, force=force)

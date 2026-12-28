@@ -333,3 +333,65 @@ def test_loop4_window_sky_bounds_and_bed_pillows(lidar_runs: dict[str, tuple[dic
     bed_nodes = [n for n in bed_gltf["nodes"] if n.get("name", "").startswith("furniture_bed_")]
     assert len(bed_nodes) == 1
     assert len(bed_gltf["meshes"][bed_nodes[0]["mesh"]]["primitives"]) >= 4
+
+
+def test_loop6_lamps_curtains_telea_floor_and_ao(lidar_runs: dict[str, tuple[dict[str, Any], Path]]) -> None:
+    from app.pipeline.texture_pbr import _inpaint_holes, _synthesize_floor_ao, _synthesize_wall_ao
+
+    # 1. All 4 rooms export interior_lamp_bulb material and wall-linked trim_curtain_* nodes
+    for ds_id, (res, art_dir) in lidar_runs.items():
+        glb_path = art_dir / "room.glb"
+        assert glb_path.stat().st_size / (1024.0 * 1024.0) < 1.6
+        gltf, _ = _parse_glb(glb_path)
+        mat_by_name = {m["name"]: m for m in gltf["materials"]}
+        assert "interior_lamp_bulb" in mat_by_name, f"{ds_id} missing interior_lamp_bulb material"
+        bulb_mat = mat_by_name["interior_lamp_bulb"]
+        assert bulb_mat["doubleSided"] is False
+        assert "emissiveFactor" in bulb_mat and bulb_mat["emissiveFactor"][0] > bulb_mat["emissiveFactor"][2]
+
+        nodes = gltf["nodes"]
+        curtain_nodes = [n for n in nodes if n.get("name", "").startswith("trim_curtain_")]
+        win_walls = {op["wall_id"] for op in res["measurements"]["openings"] if op["opening_type"] == "window"}
+        assert len(curtain_nodes) == sum(
+            1 for op in res["measurements"]["openings"] if op["opening_type"] == "window"
+        ), f"{ds_id} expected 1 curtain assembly per window, got {[n['name'] for n in curtain_nodes]}"
+        assert {n["extras"]["wall_id"] for n in curtain_nodes} == win_walls
+        for cn in curtain_nodes:
+            assert cn["name"].startswith(f"trim_curtain_{cn['extras']['wall_id']}_")
+
+        pendants = [n for n in nodes if n.get("name", "").startswith("fixture_pendant_")]
+        lamps = [n for n in nodes if n.get("name", "").startswith("fixture_lamp_")]
+        if ds_id == "l_shaped_kitchen":
+            assert len(pendants) >= 1, f"{ds_id} expected ceiling pendant fixture(s)"
+            for pn in pendants:
+                assert pn["extras"]["mount"] == "ceiling"
+        elif ds_id == "modern_living_room":
+            assert len(lamps) >= 1, f"{ds_id} expected floor lamp beside sofa"
+        elif ds_id == "master_bedroom":
+            assert len(lamps) >= 1, f"{ds_id} expected table/floor lamp fixture(s)"
+        elif ds_id == "corner_sunlit_studio":
+            assert len(pendants) + len(lamps) >= 1, f"{ds_id} expected studio lighting fixture(s)"
+
+    # 2. Verify RGB-D INPAINT_TELEA continues travertine tile grout across small (<12%) occluded hole
+    h = w = 256
+    tile = np.full((h, w, 3), [210, 200, 182], dtype=np.uint8)
+    for g in range(32, h, 64):
+        tile[g - 2 : g + 2, :] = [118, 112, 102]
+    for g in range(32, w, 64):
+        tile[:, g - 2 : g + 2] = [118, 112, 102]
+    valid = np.ones((h, w), dtype=bool)
+    valid[106:150, 96:160] = False  # ~2.9% occluded dining-table footprint crossing grout line y=128
+    repaired = _inpaint_holes(tile, valid, (168, 134, 96), is_floor=True, is_rgbd=True)
+    # Grout line at y=128 inside hole should remain noticeably darker than tile face at y=112
+    assert repaired[127:129, 102:154].mean() < repaired[110:114, 102:154].mean() - 12.0, (
+        "INPAINT_TELEA failed to continue tile grout across small RGB-D floor hole"
+    )
+
+    # 3. Verify smoothstep AO corner crease softness
+    w_ao = _synthesize_wall_ao((128, 256))
+    assert w_ao[-1, 128, 0] < w_ao[64, 128, 0] - 50
+    assert w_ao[0, 128, 0] < w_ao[64, 128, 0] - 40
+    assert w_ao[64, 0, 0] < w_ao[64, 128, 0] - 40
+    f_ao = _synthesize_floor_ao((128, 128), (-2.0, 2.0, -2.0, 2.0), [])
+    assert f_ao[0, 64, 0] < f_ao[64, 64, 0] - 50
+

@@ -24,7 +24,7 @@ def lidar_runs(datasets_root: Path, tmp_path_factory: pytest.TempPathFactory) ->
     """Run real LiDAR RGB-D reconstruction once per room and share outputs across tests."""
     out_base = tmp_path_factory.mktemp("lidar_runs")
     results: dict[str, tuple[dict[str, Any], Path]] = {}
-    for ds_id in ("modern_living_room", "l_shaped_kitchen", "master_bedroom"):
+    for ds_id in ("modern_living_room", "l_shaped_kitchen", "master_bedroom", "corner_sunlit_studio"):
         ds_dir = datasets_root / ds_id
         manifest = json.loads((ds_dir / "manifest.json").read_text(encoding="utf-8"))
         art_dir = out_base / ds_id / "artifacts"
