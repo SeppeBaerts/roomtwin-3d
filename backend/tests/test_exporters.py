@@ -311,3 +311,25 @@ def test_loop3_true_colors_vivid_sky_and_soft_fabric_normals(lidar_runs: dict[st
             assert f'def Material "mat_{furn["object_id"]}"' in usda_text
 
 
+def test_loop4_window_sky_bounds_and_bed_pillows(lidar_runs: dict[str, tuple[dict[str, Any], Path]]) -> None:
+    # Verify window_sky_* vertical span covers slightly below the opening sill edge so zero wall sliver shows
+    res, art_dir = lidar_runs["modern_living_room"]
+    gltf, _ = _parse_glb(art_dir / "room.glb")
+    acc = gltf["accessors"]
+    node_by_name = {n["name"]: n for n in gltf["nodes"]}
+    for op in res["measurements"]["openings"]:
+        if op["opening_type"] == "window":
+            sky_node = node_by_name[f"window_sky_{op['opening_id'].removeprefix('window_')}"]
+            pos_acc = acc[gltf["meshes"][sky_node["mesh"]]["primitives"][0]["attributes"]["POSITION"]]
+            sill_y = op["sill_height_m"]
+            assert pos_acc["min"][1] <= sill_y, (
+                f"window_sky bottom {pos_acc['min'][1]:.4f} above sill {sill_y:.4f}"
+            )
+            assert pos_acc["max"][1] >= sill_y + op["height_m"] - 0.01
+
+    # Verify master_bedroom GLB exports valid finite bed geometry after pillow softening
+    _, bed_art_dir = lidar_runs["master_bedroom"]
+    bed_gltf, _ = _parse_glb(bed_art_dir / "room.glb")
+    bed_nodes = [n for n in bed_gltf["nodes"] if n.get("name", "").startswith("furniture_bed_")]
+    assert len(bed_nodes) == 1
+    assert len(bed_gltf["meshes"][bed_nodes[0]["mesh"]]["primitives"]) >= 4

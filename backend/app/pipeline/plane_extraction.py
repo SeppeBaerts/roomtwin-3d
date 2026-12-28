@@ -493,6 +493,28 @@ def _detect_openings_on_walls(
         exp_scale = float(np.clip(med_lum / 165.0, 0.28, 1.0)) if is_dim_wall else 1.0
 
         gf = grid.astype(np.float32)
+        hi_spread = 0.0
+        lo_spread = 0.0
+        if is_dim_wall:
+            # Gray-world color balance removes warm tungsten casts before computing sky/door chromatic cues
+            valid_px = gf[valid]
+            mean_c = np.maximum(np.mean(valid_px, axis=0), 1e-3)
+            mean_all = float(np.mean(mean_c))
+            wb_gain = np.clip(mean_all / mean_c, 0.50, 2.0)
+            gf = np.clip(gf * wb_gain[None, None, :], 0.0, 255.0)
+            mid_f = gf[int(0.18 * gh) : int(0.88 * gh), :][mid_slice]
+            mid_lum_vals = 0.299 * mid_f[:, 0] + 0.587 * mid_f[:, 1] + 0.114 * mid_f[:, 2]
+            med_rgb = np.median(mid_f, axis=0)
+            med_lum = float(np.median(mid_lum_vals))
+            mad_lum = float(1.4826 * np.median(np.abs(mid_lum_vals - med_lum)))
+            med_rmb = float(med_rgb[0] - med_rgb[2])
+            p15_lum = float(np.percentile(mid_lum_vals, 15))
+            p85_lum = float(np.percentile(mid_lum_vals, 85))
+            # Cap percentile spread against robust MAD so openings covering >=15% of the wall
+            # do not push their own detection thresholds above themselves.
+            hi_spread = min(max(p85_lum - med_lum, 1.5 * mad_lum), max(1.5 * mad_lum + 8.0, 10.0))
+            lo_spread = min(max(med_lum - p15_lum, 1.8 * mad_lum), max(1.8 * mad_lum + 8.0, 12.0))
+
         lum = 0.299 * gf[..., 0] + 0.587 * gf[..., 1] + 0.114 * gf[..., 2]
         diff = np.linalg.norm(gf - med_rgb[None, None, :], axis=-1)
 
@@ -501,13 +523,14 @@ def _detect_openings_on_walls(
         eff_bmr_px_min = max(7.0, sky_bmr_px_min * exp_scale) if is_dim_wall else sky_bmr_px_min
         eff_bmr_mean_min = max(6.0, sky_mean_bmr_min * exp_scale) if is_dim_wall else sky_mean_bmr_min
         eff_win_px_lum = (
-            max(med_lum + max(10.0, 1.5 * mad_lum), 58.0) if is_dim_wall else 115.0
+            max(med_lum + max(3.5, min(hi_spread, 0.45 * mad_lum)), 50.0) if is_dim_wall else 115.0
         )
         eff_win_patch_lum = (
-            max(med_lum + max(16.0, 2.2 * mad_lum), 68.0)
+            max(med_lum + max(6.0, min(hi_spread * 0.6, 0.65 * mad_lum)), 56.0)
             if is_dim_wall
             else max(sky_lum_floor, med_lum + sky_lum_boost)
         )
+        eff_sky_fill_min = min(sky_fill_min, 0.48) if is_dim_wall else sky_fill_min
         dark_frame_delta = max(20.0, 55.0 * exp_scale) if is_dim_wall else 55.0
 
         sky_like = valid & (b_minus_r > eff_bmr_px_min) & (lum > eff_win_px_lum)
@@ -533,7 +556,7 @@ def _detect_openings_on_walls(
             is_balcony_glass = sill <= 0.44 and hm >= 1.55 and wm >= 1.15
             if not (sill >= 0.45 or is_balcony_glass):
                 continue
-            if 0.80 <= wm <= min(3.8, wall.length_m - 0.15) and 0.80 <= hm <= ceiling_height_m - 0.25 and fill_ratio >= sky_fill_min:
+            if 0.80 <= wm <= min(3.8, wall.length_m - 0.15) and 0.80 <= hm <= ceiling_height_m - 0.25 and fill_ratio >= eff_sky_fill_min:
                 patch = gf[y0 : y1 + 1, x0 : x1 + 1]
                 mean_lum = float(np.mean(0.299 * patch[..., 0] + 0.587 * patch[..., 1] + 0.114 * patch[..., 2]))
                 mean_bmr = float(np.mean(patch[..., 2] - patch[..., 0]))
@@ -562,7 +585,7 @@ def _detect_openings_on_walls(
         r_minus_b = gf[..., 0] - gf[..., 2]
         if is_dim_wall:
             door_diff_min = max(14.0, min(45.0, max(45.0 * exp_scale, 2.5 * mad_lum)))
-            door_lum_drop = max(8.0, min(24.0, max(24.0 * exp_scale, 1.8 * mad_lum)))
+            door_lum_drop = max(8.0, min(24.0, max(24.0 * exp_scale, lo_spread)))
             rmb_thresh = max(med_rmb + max(4.0, 12.0 * exp_scale), max(6.0, 20.0 * exp_scale))
             rb_ratio_min = 1.12
         else:
@@ -1253,10 +1276,14 @@ def _detect_furniture_clusters(
     is_rgbd: bool,
     sfm_registered_frames: int | None = None,
     total_frames: int | None = None,
+    mean_plane_residual_cm: float | None = None,
 ) -> list[FurnitureGeometry]:
     """Cluster elevated interior points above Y = 0.05 m into semantic furniture objects."""
-    if not is_rgbd and sfm_registered_frames is not None and total_frames is not None and total_frames > 0:
-        if float(sfm_registered_frames) / float(total_frames) < 0.75:
+    if not is_rgbd:
+        if sfm_registered_frames is not None and total_frames is not None and total_frames > 0:
+            if float(sfm_registered_frames) / float(total_frames) < 0.85:
+                return []
+        if mean_plane_residual_cm is not None and float(mean_plane_residual_cm) >= 1.2:
             return []
     min_cloud_pts = 300 if is_rgbd else 800
     if cloud.points.shape[0] < min_cloud_pts:
@@ -1559,6 +1586,7 @@ def extract_room_architecture(
     openings = _detect_openings_on_walls(
         walls, frames, ceiling_height_m, is_rgbd=is_rgbd, sfm_registered_frames=sfm_registered_frames
     )
+    mean_residual_cm = round(float((floor_res + ceil_res + wall_res) / 3.0 * 100.0), 3)
     furniture = _detect_furniture_clusters(
         cloud,
         floor_poly,
@@ -1567,7 +1595,7 @@ def extract_room_architecture(
         is_rgbd=is_rgbd,
         sfm_registered_frames=sfm_registered_frames,
         total_frames=len(frames),
+        mean_plane_residual_cm=mean_residual_cm,
     )
 
-    mean_residual_cm = round(float((floor_res + ceil_res + wall_res) / 3.0 * 100.0), 3)
     return floor_poly, round(ceiling_height_m, 4), walls, openings, furniture, mean_residual_cm

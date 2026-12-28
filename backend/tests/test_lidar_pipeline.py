@@ -150,10 +150,36 @@ def test_bogus_furniture_oversized_and_sliver_rejection() -> None:
     )
     assert len(_detect_furniture_clusters(fridge_cloud, poly, walls, ceil_h, is_rgbd=True)) == 1
 
-    # 5. rgb_only <75% registered pose ratio gate blocks hallucinated furniture clouds
+    # 5. rgb_only gate requires BOTH pose_ratio >= 0.85 AND mean_plane_residual_cm < 1.2
     assert (
         _detect_furniture_clusters(
             fridge_cloud, poly, walls, ceil_h, is_rgbd=False, sfm_registered_frames=6, total_frames=12
+        )
+        == []
+    )
+    assert (
+        _detect_furniture_clusters(
+            fridge_cloud,
+            poly,
+            walls,
+            ceil_h,
+            is_rgbd=False,
+            sfm_registered_frames=10,
+            total_frames=12,
+            mean_plane_residual_cm=0.5,
+        )
+        == []
+    )
+    assert (
+        _detect_furniture_clusters(
+            fridge_cloud,
+            poly,
+            walls,
+            ceil_h,
+            is_rgbd=False,
+            sfm_registered_frames=11,
+            total_frames=12,
+            mean_plane_residual_cm=1.5,
         )
         == []
     )
@@ -215,4 +241,21 @@ def test_dim_hallway_opening_detection_and_table_vs_sofa() -> None:
     assert len(ops) >= 1, f"Expected >= 1 opening in dim hallway, got {ops}"
     assert op_types == {"window", "door"}, f"Expected both dim window and dim door, got {op_types}"
 
+    # 3. Warm tungsten-tinted dim hallway (0.52 / 0.47 / 0.40 relative channel tint, avg RGB ~65)
+    # Gray-world balance restores cool daylight sky contrast and keeps warm wood door detected
+    tint = np.array([0.52, 0.47, 0.40], dtype=np.float32) / 0.47
+    wall_base = np.array([68.0, 66.0, 64.0], dtype=np.float32)
+    win_base = np.array([82.0, 92.0, 104.0], dtype=np.float32)
+    door_base = np.array([46.0, 32.0, 22.0], dtype=np.float32)
+    img_win_warm = np.full((h_img, w_img, 3), np.clip(wall_base * tint, 0, 255).astype(np.uint8), dtype=np.uint8)
+    img_win_warm[38:142, 95:225] = np.clip(win_base * tint, 0, 255).astype(np.uint8)
+    img_door_warm = np.full((h_img, w_img, 3), np.clip(wall_base * tint, 0, 255).astype(np.uint8), dtype=np.uint8)
+    img_door_warm[35:238, 122:198] = np.clip(door_base * tint, 0, 255).astype(np.uint8)
 
+    warm_frames = [
+        LoadedFrame("fw_win", img_win_warm, intr, _make_pose((0.0, 1.15, 0.95), (0.0, 1.15, -1.15))),
+        LoadedFrame("fw_door", img_door_warm, intr, _make_pose((0.0, 1.15, -0.95), (0.0, 1.15, 1.15))),
+    ]
+    warm_ops = _detect_openings_on_walls(walls, warm_frames, ceiling_height_m=2.30, is_rgbd=True)
+    warm_types = {op.opening_type for op in warm_ops}
+    assert warm_types == {"window", "door"}, f"Warm dim hallway missed opening(s): got {warm_types}"
