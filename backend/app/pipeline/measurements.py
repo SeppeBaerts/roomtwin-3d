@@ -320,6 +320,10 @@ def rescale_measurements_dict(measurements: dict[str, Any], ratio: float) -> dic
             }
         )
 
+    mode = measurements["accuracy_estimate"]["mode"]
+    new_accuracy = compute_accuracy_estimate(mode, True)
+    new_bound_cm = float(new_accuracy["wall_error_bound_cm"])
+
     new_annotations = []
     for ann in measurements.get("annotations", []):
         sa = [round(v * r, 4) for v in ann["snapped_point_a"]]
@@ -338,6 +342,7 @@ def rescale_measurements_dict(measurements: dict[str, Any], ratio: float) -> dic
                 "horizontal_distance_m": round(math.hypot(dx, dz), 4),
                 "vertical_delta_m": round(dy, 4),
                 "delta_xyz": [round(dx, 4), round(dy, 4), round(dz, 4)],
+                "accuracy_bound_cm": new_bound_cm,
                 "scale_calibrated": True,
             }
         )
@@ -351,14 +356,13 @@ def rescale_measurements_dict(measurements: dict[str, Any], ratio: float) -> dic
 
     xs = [p[0] for p in new_poly]
     zs = [p[1] for p in new_poly]
-    mode = measurements["accuracy_estimate"]["mode"]
     old_scale = float(measurements.get("scale_factor", 1.0))
 
     updated: dict[str, Any] = {
         **measurements,
         "scale_calibrated": True,
         "scale_factor": round(old_scale * r, 5),
-        "accuracy_estimate": compute_accuracy_estimate(mode, True),
+        "accuracy_estimate": new_accuracy,
         "summary": {
             "floor_area_m2": floor_area,
             "wall_area_m2": wall_area,

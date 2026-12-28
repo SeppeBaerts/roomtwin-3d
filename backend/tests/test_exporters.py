@@ -113,6 +113,9 @@ def test_ply_usdz_alignment_and_zero_emoji_svg(lidar_runs: dict[str, tuple[dict[
             usda_text = zf.read("room.usda").decode("utf-8")
             assert "#usda 1.0" in usda_text
             assert "UsdPreviewSurface" in usda_text
+            assert 'def Mesh "floor"' in usda_text
+            for op in lidar_runs[ds_id][0]["measurements"]["openings"]:
+                assert f'def Mesh "{op["opening_id"]}"' in usda_text, f"{ds_id} USDZ missing opening {op['opening_id']}"
 
         # 3. Valid SVG floorplan with zero emojis
         svg_text = (art_dir / "floorplan.svg").read_text(encoding="utf-8")

@@ -193,3 +193,20 @@ class SessionStore:
             self._subscribers[session_id] = [(lp, q) for lp, q in subs if q is not queue]
             if not self._subscribers[session_id]:
                 del self._subscribers[session_id]
+
+    def delete(self, session_id: str) -> None:
+        """Remove a session record from memory and delete its on-disk directory."""
+        import shutil
+
+        if not SESSION_ID_RE.match(session_id):
+            return
+        with self._lock:
+            self._cache.pop(session_id, None)
+            self._subscribers.pop(session_id, None)
+            try:
+                p = self.session_dir(session_id)
+            except ValueError:
+                return
+        if p.exists():
+            shutil.rmtree(p, ignore_errors=True)
+

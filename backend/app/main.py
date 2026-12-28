@@ -4,18 +4,22 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import mimetypes
+import os
 import re
-import threading
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, AsyncIterator
 
-from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from jsonschema import ValidationError
+from starlette.datastructures import UploadFile as StarletteUploadFile
 
 from app.config import (
     ALLOWED_IMAGE_CONTENT_TYPES,
@@ -26,7 +30,6 @@ from app.config import (
     MIN_FRAMES,
     SERVICE_NAME,
     SERVICE_VERSION,
-    STATIC_DIR_ENV,
     SUPPORTED_MODES,
     ensure_directories,
     get_cors_origins,
@@ -52,6 +55,10 @@ mimetypes.add_type("model/vnd.usdz+zip", ".usdz")
 mimetypes.add_type("image/svg+xml", ".svg")
 
 _SAFE_UPLOAD_EXT_RE = re.compile(r"^\.(jpg|jpeg|png|webp)$", re.IGNORECASE)
+_SAFE_FILENAME_RE = re.compile(r"^(?!.*\.\.)[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$")
+_MAX_MANIFEST_BYTES = 2 * 1024 * 1024  # 2 MB
+_MAX_PIPELINE_WORKERS = 2
+
 _ARTIFACT_MIME_TYPES: dict[str, str] = {
     ".glb": "model/gltf-binary",
     ".usdz": "model/vnd.usdz+zip",
@@ -88,17 +95,22 @@ def create_app(
 ) -> FastAPI:
     ds_root = (datasets_root or DATASETS_DIR).resolve()
     store = SessionStore(root=sessions_root)
+    executor = ThreadPoolExecutor(max_workers=_MAX_PIPELINE_WORKERS, thread_name_prefix="roomtwin-worker")
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         ensure_directories()
         if auto_generate_datasets:
             ensure_all_datasets(output_root=ds_root)
-        yield
+        try:
+            yield
+        finally:
+            executor.shutdown(wait=False, cancel_futures=False)
 
     app = FastAPI(title="RoomTwin 3D Reconstruction API", version=SERVICE_VERSION, lifespan=lifespan)
     app.state.store = store
     app.state.datasets_root = ds_root
+    app.state.executor = executor
 
     app.add_middleware(
         CORSMiddleware,
@@ -116,6 +128,24 @@ def create_app(
     async def _handle_http_exc(_req: Request, exc: HTTPException) -> JSONResponse:
         code = "NOT_FOUND" if exc.status_code == 404 else "BAD_REQUEST" if exc.status_code == 400 else "HTTP_ERROR"
         return _error_response(exc.status_code, code, str(exc.detail))
+
+    @app.exception_handler(RequestValidationError)
+    async def _handle_validation_error(_req: Request, exc: RequestValidationError) -> JSONResponse:
+        safe_errors = json.loads(json.dumps(exc.errors(), default=str))
+        return _error_response(
+            422,
+            "VALIDATION_ERROR",
+            "Request validation failed.",
+            {"errors": safe_errors},
+        )
+
+    @app.exception_handler(Exception)
+    async def _handle_unexpected_error(_req: Request, _exc: Exception) -> JSONResponse:
+        return _error_response(
+            500,
+            "INTERNAL_ERROR",
+            "An unexpected internal server error occurred.",
+        )
 
     def _launch_pipeline_job(
         session_id: str,
@@ -165,8 +195,7 @@ def create_app(
                     error={"code": "RECONSTRUCTION_FAILED", "message": str(exc), "details": None},
                 )
 
-        t = threading.Thread(target=_worker, name=f"roomtwin-{session_id}", daemon=True)
-        t.start()
+        executor.submit(_worker)
 
     @app.get("/api/health")
     async def health() -> dict[str, Any]:
@@ -224,6 +253,8 @@ def create_app(
 
     @app.get("/api/datasets/{dataset_id}/frames/{frame_id}")
     async def get_dataset_frame(dataset_id: str, frame_id: str) -> FileResponse:
+        if "\x00" in dataset_id or "\x00" in frame_id:
+            raise AppError(400, "INVALID_FRAME_ID", "Null bytes are not permitted in identifiers.")
         if dataset_id not in ALL_ROOM_SPECS:
             raise AppError(404, "DATASET_NOT_FOUND", f"Dataset '{dataset_id}' does not exist.")
         stem = frame_id[:-4] if frame_id.lower().endswith(".jpg") else frame_id
@@ -236,14 +267,14 @@ def create_app(
         return FileResponse(path=target, media_type="image/jpeg")
 
     @app.post("/api/sessions", status_code=202)
-    async def create_session(
-        frames: list[UploadFile] = File(...),
-        depth_maps: list[UploadFile] = File(default=[]),
-        manifest: str | None = Form(default=None),
-        name: str | None = Form(default=None),
-        sensor_mode: str | None = Form(default=None),
-        scale_reference_m: float | None = Form(default=None),
-    ) -> dict[str, Any]:
+    async def create_session(request: Request) -> dict[str, Any]:
+        form = await request.form()
+
+        frame_items = form.getlist("frames")
+        frames = [item for item in frame_items if isinstance(item, StarletteUploadFile)]
+        depth_items = form.getlist("depth_maps")
+        depth_maps = [item for item in depth_items if isinstance(item, StarletteUploadFile)]
+
         if len(frames) < MIN_FRAMES or len(frames) > MAX_FRAMES:
             raise AppError(
                 400,
@@ -251,18 +282,55 @@ def create_app(
                 f"Between {MIN_FRAMES} and {MAX_FRAMES} RGB frames are required for reconstruction.",
                 {"received_frames": len(frames)},
             )
-        if scale_reference_m is not None and (scale_reference_m < 0.1 or scale_reference_m > 50.0):
-            raise AppError(400, "INVALID_SCALE_REFERENCE", "scale_reference_m must be within [0.1, 50.0].")
 
-        parsed_manifest: dict[str, Any] | None = None
-        if manifest:
+        raw_name = form.get("name")
+        name_str = raw_name if isinstance(raw_name, str) else None
+        raw_mode = form.get("sensor_mode")
+        sensor_mode = raw_mode.strip() if isinstance(raw_mode, str) and raw_mode.strip() else None
+
+        scale_reference_m: float | None = None
+        raw_scale = form.get("scale_reference_m")
+        if isinstance(raw_scale, str) and raw_scale.strip():
             try:
-                parsed_manifest = json.loads(manifest)
-                validate_capture_bundle(parsed_manifest)
-            except (json.JSONDecodeError, ValidationError) as exc:
-                raise AppError(400, "INVALID_MANIFEST", f"Invalid capture bundle manifest: {exc}") from exc
+                scale_reference_m = float(raw_scale.strip())
+            except ValueError as exc:
+                raise AppError(400, "INVALID_SCALE_REFERENCE", "scale_reference_m must be a valid number.") from exc
+            if not math.isfinite(scale_reference_m) or scale_reference_m < 0.1 or scale_reference_m > 50.0:
+                raise AppError(400, "INVALID_SCALE_REFERENCE", "scale_reference_m must be finite and within [0.1, 50.0].")
 
-        # Choose mode
+        # Accept manifest as either a JSON string form field OR an uploaded manifest.json file
+        parsed_manifest: dict[str, Any] | None = None
+        raw_manifest = form.get("manifest")
+        if raw_manifest is not None:
+            if isinstance(raw_manifest, StarletteUploadFile):
+                manifest_bytes = await raw_manifest.read(_MAX_MANIFEST_BYTES + 1)
+                if len(manifest_bytes) > _MAX_MANIFEST_BYTES:
+                    raise AppError(413, "FILE_TOO_LARGE", "manifest.json exceeds 2 MB limit.")
+                try:
+                    manifest_text = manifest_bytes.decode("utf-8")
+                except UnicodeDecodeError as exc:
+                    raise AppError(400, "INVALID_MANIFEST", "manifest.json must be valid UTF-8.") from exc
+            elif isinstance(raw_manifest, str):
+                manifest_text = raw_manifest
+            else:
+                raise AppError(400, "INVALID_MANIFEST", "Unsupported manifest form field type.")
+
+            if manifest_text.strip():
+                try:
+                    parsed_manifest = json.loads(manifest_text)
+                    validate_capture_bundle(parsed_manifest)
+                except (json.JSONDecodeError, ValidationError) as exc:
+                    raise AppError(400, "INVALID_MANIFEST", f"Invalid capture bundle manifest: {exc}") from exc
+
+        # Fall back to manifest scale_reference when form field omitted
+        if scale_reference_m is None and parsed_manifest is not None:
+            sr = parsed_manifest.get("scale_reference")
+            if isinstance(sr, dict) and sr.get("known_distance_m") is not None:
+                cand_scale = float(sr["known_distance_m"])
+                if math.isfinite(cand_scale) and 0.1 <= cand_scale <= 50.0:
+                    scale_reference_m = cand_scale
+
+        # Determine effective sensor mode
         if sensor_mode is not None:
             if sensor_mode not in SUPPORTED_MODES:
                 raise AppError(400, "INVALID_SENSOR_MODE", f"Unsupported sensor_mode: {sensor_mode!r}")
@@ -274,22 +342,13 @@ def create_app(
         else:
             eff_mode = "rgb_only"
 
-        display_name = (name or (parsed_manifest or {}).get("session_name") or "Uploaded Room Capture").strip()[:120]
-        rec = store.create(
-            name=display_name or "Uploaded Room Capture",
-            sensor_mode=eff_mode,
-            frame_count=len(frames),
-            dataset_id=None,
-            scale_calibrated=(eff_mode != "rgb_only" or scale_reference_m is not None),
-        )
-        sid = rec["session_id"]
-        in_dir = store.input_dir(sid)
-
-        # Save uploaded RGB frames safely with strict size & extension validation
-        saved_rgb_names: dict[str, str] = {}
-        frame_tuples: list[tuple[str, str, str | None, str | None]] = []
+        # Validate & stage ALL uploads before creating a session record (zero zombie sessions)
+        staged_rgb: list[tuple[str, str, bytes]] = []
+        used_rgb_names: set[str] = set()
         for idx, up in enumerate(frames):
             orig_name = Path(up.filename or f"frame_{idx:03d}.jpg").name
+            if "\x00" in orig_name:
+                raise AppError(400, "INVALID_FILENAME", f"Rejected unsafe filename: {orig_name!r}")
             ext = Path(orig_name).suffix.lower()
             if not _SAFE_UPLOAD_EXT_RE.match(ext):
                 if up.content_type and up.content_type.lower() in ALLOWED_IMAGE_CONTENT_TYPES:
@@ -303,48 +362,88 @@ def create_app(
             if len(data) < 32:
                 raise AppError(400, "EMPTY_UPLOAD", f"Frame '{orig_name}' is empty or invalid.")
 
-            # Preserve safe basename when manifest references it
-            safe_stem = re.sub(r"[^a-zA-Z0-9_-]", "_", Path(orig_name).stem)[:64] or f"frame_{idx:03d}"
-            target_name = orig_name if (parsed_manifest and re.match(r"^(?!.*\.\.)[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$", orig_name)) else f"{safe_stem}{ext}"
-            target_path = (in_dir / target_name).resolve()
-            if not target_path.is_relative_to(in_dir.resolve()):
-                raise AppError(400, "INVALID_FILENAME", f"Rejected unsafe filename: {orig_name!r}")
-            target_path.write_bytes(data)
-            saved_rgb_names[target_name] = safe_stem
-            frame_tuples.append((safe_stem, target_name, None, None))
+            safe_stem = re.sub(r"[^a-zA-Z0-9_-]", "_", Path(orig_name).stem)[:56] or f"frame_{idx:03d}"
+            if parsed_manifest is not None and _SAFE_FILENAME_RE.match(orig_name):
+                target_name = orig_name
+                frame_id = safe_stem
+            else:
+                # Deduplicate colliding upload names (e.g. multiple iOS Safari image.jpg files)
+                target_name = f"{safe_stem}{ext}"
+                frame_id = safe_stem
+                suffix_idx = 0
+                while target_name in used_rgb_names:
+                    suffix_idx += 1
+                    frame_id = f"{safe_stem}_{suffix_idx:03d}"
+                    target_name = f"{frame_id}{ext}"
+            used_rgb_names.add(target_name)
+            staged_rgb.append((frame_id, target_name, data))
 
-        # Save optional depth maps
-        saved_depths: dict[str, str] = {}
+        staged_aux: list[tuple[str, bytes]] = []
         for idx, dup in enumerate(depth_maps):
             orig_d = Path(dup.filename or f"frame_{idx:03d}_depth.png").name
+            if "\x00" in orig_d:
+                raise AppError(400, "INVALID_FILENAME", f"Rejected unsafe depth filename: {orig_d!r}")
             data = await dup.read(MAX_UPLOAD_BYTES_PER_FILE + 1)
             if len(data) > MAX_UPLOAD_BYTES_PER_FILE:
                 raise AppError(413, "FILE_TOO_LARGE", f"Depth map '{orig_d}' exceeds 20 MB limit.")
-            if not re.match(r"^(?!.*\.\.)[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$", orig_d):
+            if len(data) < 16:
+                raise AppError(400, "EMPTY_UPLOAD", f"Depth map '{orig_d}' is empty or invalid.")
+            if not _SAFE_FILENAME_RE.match(orig_d):
                 orig_d = f"frame_{idx:03d}_depth.png"
-            d_path = (in_dir / orig_d).resolve()
-            if not d_path.is_relative_to(in_dir.resolve()):
-                raise AppError(400, "INVALID_FILENAME", f"Rejected unsafe depth filename: {orig_d!r}")
-            d_path.write_bytes(data)
-            saved_depths[orig_d] = orig_d
+            staged_aux.append((orig_d, data))
 
-        # Match depths by stem when no manifest supplied
-        if not parsed_manifest and saved_depths:
-            updated_tuples = []
-            for fid, rname, _, _ in frame_tuples:
-                matched_d = saved_depths.get(f"{fid}_depth.png")
-                updated_tuples.append((fid, rname, matched_d, None))
-            frame_tuples = updated_tuples
-
-        _launch_pipeline_job(
-            session_id=sid,
-            input_dir=in_dir,
+        display_name = (name_str or (parsed_manifest or {}).get("session_name") or "Uploaded Room Capture").strip()[:120]
+        rec = store.create(
+            name=display_name or "Uploaded Room Capture",
             sensor_mode=eff_mode,
-            manifest=parsed_manifest,
-            frame_filenames=None if parsed_manifest else frame_tuples,
-            scale_reference_m=scale_reference_m,
+            frame_count=len(staged_rgb),
+            dataset_id=None,
+            scale_calibrated=(eff_mode != "rgb_only" or scale_reference_m is not None),
         )
-        return rec
+        sid = rec["session_id"]
+
+        try:
+            in_dir = store.input_dir(sid)
+            in_root = in_dir.resolve()
+            frame_tuples: list[tuple[str, str, str | None, str | None]] = []
+            for fid, target_name, data in staged_rgb:
+                target_path = (in_root / target_name).resolve()
+                if not target_path.is_relative_to(in_root):
+                    raise AppError(400, "INVALID_FILENAME", f"Rejected unsafe filename: {target_name!r}")
+                target_path.write_bytes(data)
+                frame_tuples.append((fid, target_name, None, None))
+
+            saved_aux_names: set[str] = set()
+            for aux_name, data in staged_aux:
+                a_path = (in_root / aux_name).resolve()
+                if not a_path.is_relative_to(in_root):
+                    raise AppError(400, "INVALID_FILENAME", f"Rejected unsafe auxiliary filename: {aux_name!r}")
+                a_path.write_bytes(data)
+                saved_aux_names.add(aux_name)
+
+            if not parsed_manifest and saved_aux_names:
+                frame_tuples = [
+                    (
+                        fid,
+                        rname,
+                        f"{fid}_depth.png" if f"{fid}_depth.png" in saved_aux_names else None,
+                        f"{fid}_conf.png" if f"{fid}_conf.png" in saved_aux_names else None,
+                    )
+                    for fid, rname, _, _ in frame_tuples
+                ]
+
+            _launch_pipeline_job(
+                session_id=sid,
+                input_dir=in_dir,
+                sensor_mode=eff_mode,
+                manifest=parsed_manifest,
+                frame_filenames=None if parsed_manifest else frame_tuples,
+                scale_reference_m=scale_reference_m,
+            )
+            return rec
+        except Exception:
+            store.delete(sid)
+            raise
 
     @app.post("/api/sessions/from-dataset/{dataset_id}", status_code=202)
     async def create_session_from_dataset(
@@ -374,7 +473,6 @@ def create_app(
         )
         sid = rec["session_id"]
 
-        # When mode == "rgb_only", pass manifest with depth/pose fields stripped so pipeline NEVER reads them
         effective_manifest = manifest
         if req.mode == "rgb_only":
             effective_manifest = {
@@ -410,7 +508,7 @@ def create_app(
 
     @app.get("/api/sessions/{session_id}")
     async def get_session(session_id: str) -> dict[str, Any]:
-        if not SESSION_ID_RE.match(session_id):
+        if "\x00" in session_id or not SESSION_ID_RE.match(session_id):
             raise AppError(400, "INVALID_SESSION_ID", f"Invalid session_id: {session_id!r}")
         rec = store.get(session_id)
         if rec is None:
@@ -419,7 +517,7 @@ def create_app(
 
     @app.get("/api/sessions/{session_id}/events")
     async def stream_session_events(session_id: str) -> StreamingResponse:
-        if not SESSION_ID_RE.match(session_id):
+        if "\x00" in session_id or not SESSION_ID_RE.match(session_id):
             raise AppError(400, "INVALID_SESSION_ID", f"Invalid session_id: {session_id!r}")
         initial = store.get(session_id)
         if initial is None:
@@ -458,9 +556,9 @@ def create_app(
 
     @app.get("/api/sessions/{session_id}/artifacts/{filename:path}")
     async def get_artifact(session_id: str, filename: str) -> FileResponse:
-        if not SESSION_ID_RE.match(session_id):
+        if "\x00" in session_id or not SESSION_ID_RE.match(session_id):
             raise AppError(400, "INVALID_SESSION_ID", f"Invalid session_id: {session_id!r}")
-        if not filename or filename.startswith("/") or "\\" in filename or ".." in filename.split("/"):
+        if "\x00" in filename or not filename or filename.startswith("/") or "\\" in filename or ".." in filename.split("/"):
             raise AppError(400, "INVALID_ARTIFACT_PATH", f"Rejected unsafe artifact path: {filename!r}")
         if store.get(session_id) is None:
             raise AppError(404, "SESSION_NOT_FOUND", f"Session '{session_id}' not found.")
@@ -477,7 +575,7 @@ def create_app(
 
     @app.post("/api/sessions/{session_id}/measure")
     async def measure_session(session_id: str, body: MeasureRequest) -> dict[str, Any]:
-        if not SESSION_ID_RE.match(session_id):
+        if "\x00" in session_id or not SESSION_ID_RE.match(session_id):
             raise AppError(400, "INVALID_SESSION_ID", f"Invalid session_id: {session_id!r}")
         rec = store.get(session_id)
         if rec is None:
@@ -507,7 +605,7 @@ def create_app(
 
     @app.post("/api/sessions/{session_id}/calibrate-scale")
     async def calibrate_scale(session_id: str, body: CalibrateScaleRequest) -> dict[str, Any]:
-        if not SESSION_ID_RE.match(session_id):
+        if "\x00" in session_id or not SESSION_ID_RE.match(session_id):
             raise AppError(400, "INVALID_SESSION_ID", f"Invalid session_id: {session_id!r}")
         rec = store.get(session_id)
         if rec is None:
@@ -553,9 +651,10 @@ def create_app(
         )
         return updated_rec
 
-    # Optionally serve built web SPA when ROOMTWIN_STATIC_DIR points to a valid directory
-    if STATIC_DIR_ENV:
-        static_path = Path(STATIC_DIR_ENV).resolve()
+    # Optionally serve built web SPA (read dynamically inside create_app)
+    static_dir_env = os.environ.get("ROOMTWIN_STATIC_DIR")
+    if static_dir_env:
+        static_path = Path(static_dir_env).resolve()
         if static_path.is_dir():
             app.mount("/", StaticFiles(directory=str(static_path), html=True), name="static")
 

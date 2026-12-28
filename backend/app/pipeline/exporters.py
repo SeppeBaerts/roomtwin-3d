@@ -882,22 +882,66 @@ def _export_room_usdz(scene: RoomScene, out_path: Path) -> None:
         }}''')
         return f"/Room/Looks/mat_{name}"
 
-    # Floor
+    # Floor (inward normal +Y, matching GLB winding)
     f_pos = np.array([[x, 0.0, z] for x, z in poly], dtype=np.float32)
     f_uv = np.array([[(x - x0) / span_x, (z - z0) / span_z] for x, z in poly], dtype=np.float32)
-    f_idx = np.asarray([i for t in tris for i in t], dtype=np.uint32)
+    f_idx_list: list[int] = []
+    for a, b, c in tris:
+        pa, pb, pc = f_pos[a], f_pos[b], f_pos[c]
+        cross_y = float(np.cross(pb - pa, pc - pa)[1])
+        if cross_y >= 0.0:
+            f_idx_list.extend([a, b, c])
+        else:
+            f_idx_list.extend([a, c, b])
+    f_idx = np.asarray(f_idx_list, dtype=np.uint32)
     f_mat = add_textured_mat("floor", scene.surface_maps["floor"]) if "floor" in scene.surface_maps else add_color_mat("floor", (0.68, 0.54, 0.39))
     mesh_blocks.append(_usda_mesh_block("floor", f_pos, f_uv, f_idx, f_mat))
 
-    # Walls
+    # Walls (inward winding verified against inward_normal, matching GLB)
     for w in scene.walls:
         x1w, z1w = w.start_xz
         x2w, z2w = w.end_xz
-        w_pos = np.array([[x1w, 0.0, z1w], [x2w, 0.0, z2w], [x2w, ceil_h, z2w], [x1w, ceil_h, z1w]], dtype=np.float32)
+        p0 = np.array([x1w, 0.0, z1w], dtype=np.float32)
+        p1 = np.array([x2w, 0.0, z2w], dtype=np.float32)
+        p2 = np.array([x2w, ceil_h, z2w], dtype=np.float32)
+        p3 = np.array([x1w, ceil_h, z1w], dtype=np.float32)
+        w_pos = np.stack([p0, p1, p2, p3], axis=0)
         w_uv = np.array([[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]], dtype=np.float32)
-        w_idx = np.array([0, 1, 2, 0, 2, 3], dtype=np.uint32)
+        wnrm = np.asarray(w.inward_normal, dtype=np.float32)
+        tri_n = np.cross(p1 - p0, p2 - p0)
+        w_idx = np.array([0, 1, 2, 0, 2, 3] if float(np.dot(tri_n, wnrm)) >= 0.0 else [0, 2, 1, 0, 3, 2], dtype=np.uint32)
         w_mat = add_textured_mat(w.wall_id, scene.surface_maps[w.wall_id]) if w.wall_id in scene.surface_maps else add_color_mat(w.wall_id, (0.86, 0.84, 0.80))
         mesh_blocks.append(_usda_mesh_block(w.wall_id, w_pos, w_uv, w_idx, w_mat))
+
+    # Openings (windows with translucent glazing, doors with walnut wood finish)
+    win_mat_path: str | None = None
+    door_mat_path: str | None = None
+    for op in scene.openings:
+        tx, _, tz = op.tangent
+        nx, _, nz = op.inward_normal
+        cx, cy, cz = op.center_xyz
+        hw = op.width_m * 0.5
+        hh = op.height_m * 0.5
+        push = 0.015
+        p0 = np.array([cx - tx * hw + nx * push, cy - hh, cz - tz * hw + nz * push], dtype=np.float32)
+        p1 = np.array([cx + tx * hw + nx * push, cy - hh, cz + tz * hw + nz * push], dtype=np.float32)
+        p2 = np.array([cx + tx * hw + nx * push, cy + hh, cz + tz * hw + nz * push], dtype=np.float32)
+        p3 = np.array([cx - tx * hw + nx * push, cy + hh, cz - tz * hw + nz * push], dtype=np.float32)
+        op_pos = np.stack([p0, p1, p2, p3], axis=0)
+        op_uv = np.array([[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]], dtype=np.float32)
+        tri_n = np.cross(p1 - p0, p2 - p0)
+        op_idx = np.array(
+            [0, 1, 2, 0, 2, 3] if float(np.dot(tri_n, op.inward_normal)) >= 0.0 else [0, 2, 1, 0, 3, 2],
+            dtype=np.uint32,
+        )
+        if op.opening_type == "window":
+            if win_mat_path is None:
+                win_mat_path = add_color_mat("window_glass", (0.82, 0.91, 0.96), opacity=0.28, roughness=0.08)
+            mesh_blocks.append(_usda_mesh_block(op.opening_id, op_pos, op_uv, op_idx, win_mat_path))
+        else:
+            if door_mat_path is None:
+                door_mat_path = add_color_mat("door_wood", (0.44, 0.30, 0.20), opacity=1.0, roughness=0.44)
+            mesh_blocks.append(_usda_mesh_block(op.opening_id, op_pos, op_uv, op_idx, door_mat_path))
 
     # Furniture boxes
     for furn in scene.furniture:
@@ -1108,6 +1152,7 @@ def export_all_artifacts(
     svg_path = artifacts_dir / "floorplan.svg"
     json_path = artifacts_dir / "measurements.json"
 
+    _save_scene_metadata(scene, artifacts_dir / "scene_metadata.json")
     vert_count, tri_count = _export_room_glb(scene, glb_path, measurements)
     _export_room_ply(scene.point_cloud, ply_path)
     _export_room_usdz(scene, usdz_path)
@@ -1121,6 +1166,37 @@ def export_all_artifacts(
     }
 
 
+def _save_scene_metadata(scene: RoomScene, meta_path: Path) -> None:
+    """Persist visual geometry metadata so /calibrate-scale preserves colors and multi-part meshes."""
+    payload: dict[str, Any] = {
+        "walls": {
+            w.wall_id: {"label": w.label, "surface_material": w.surface_material}
+            for w in scene.walls
+        },
+        "openings": {
+            op.opening_id: {"style": op.style}
+            for op in scene.openings
+        },
+        "furniture": {
+            f.object_id: {
+                "dominant_color_rgb": [int(c) for c in f.dominant_color_rgb],
+                "parts": [
+                    {
+                        "offset_xyz": [float(v) for v in p.offset_xyz],
+                        "size_xyz": [float(v) for v in p.size_xyz],
+                        "color_rgb": [int(c) for c in p.color_rgb],
+                        "roughness": float(p.roughness),
+                        "metallic": float(p.metallic),
+                    }
+                    for p in f.parts
+                ],
+            }
+            for f in scene.furniture
+        },
+    }
+    meta_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+
 def rebuild_artifacts_from_scaled_measurements(
     artifacts_dir: Path,
     measurements: dict[str, Any],
@@ -1128,9 +1204,17 @@ def rebuild_artifacts_from_scaled_measurements(
 ) -> None:
     """Rescale room.ply + textures-backed RoomScene shell and re-export all 5 artifacts cleanly."""
     from app.pipeline.plane_extraction import build_walls_from_polygon
-    from app.pipeline.types import FurnitureGeometry, LightPortal, OpeningGeometry, PBRMaterialMaps
+    from app.pipeline.types import FurnitureGeometry, FurniturePartMesh, LightPortal, OpeningGeometry, PBRMaterialMaps
 
-    # Load existing textures from artifacts_dir/textures/
+    meta_path = artifacts_dir / "scene_metadata.json"
+    scene_meta: dict[str, Any] = {}
+    if meta_path.is_file():
+        try:
+            scene_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except Exception:
+            scene_meta = {}
+
+    # Load existing textures from artifacts_dir/textures/ with closed file handles
     textures_dir = artifacts_dir / "textures"
     surface_maps: dict[str, PBRMaterialMaps] = {}
     if textures_dir.is_dir():
@@ -1140,12 +1224,20 @@ def rebuild_artifacts_from_scaled_measurements(
             mr_path = textures_dir / f"{surf_name}_mr.png"
             ao_path = textures_dir / f"{surf_name}_ao.png"
             if norm_path.is_file() and mr_path.is_file() and ao_path.is_file():
+                with Image.open(base_path) as im_b:
+                    base_arr = np.asarray(im_b.convert("RGB"), dtype=np.uint8).copy()
+                with Image.open(norm_path) as im_n:
+                    norm_arr = np.asarray(im_n.convert("RGB"), dtype=np.uint8).copy()
+                with Image.open(mr_path) as im_m:
+                    mr_arr = np.asarray(im_m.convert("RGB"), dtype=np.uint8).copy()
+                with Image.open(ao_path) as im_a:
+                    ao_arr = np.asarray(im_a.convert("RGB"), dtype=np.uint8).copy()
                 surface_maps[surf_name] = PBRMaterialMaps(
                     name=surf_name,
-                    base_color=np.asarray(Image.open(base_path).convert("RGB")),
-                    normal_map=np.asarray(Image.open(norm_path).convert("RGB")),
-                    metallic_roughness=np.asarray(Image.open(mr_path).convert("RGB")),
-                    occlusion=np.asarray(Image.open(ao_path).convert("RGB")),
+                    base_color=base_arr,
+                    normal_map=norm_arr,
+                    metallic_roughness=mr_arr,
+                    occlusion=ao_arr,
                 )
 
     # Read & rescale PLY point cloud
@@ -1157,13 +1249,21 @@ def rebuild_artifacts_from_scaled_measurements(
     poly = [(float(p[0]), float(p[1])) for p in measurements["floor_polygon_xz"]]
     ceil_h = float(measurements["summary"]["ceiling_height_m"])
     walls = build_walls_from_polygon(poly, ceil_h)
+    wall_meta = scene_meta.get("walls", {})
+    for w in walls:
+        wm = wall_meta.get(w.wall_id)
+        if wm:
+            w.label = str(wm.get("label", w.label))
+            w.surface_material = str(wm.get("surface_material", w.surface_material))
     wall_map = {w.wall_id: w for w in walls}
 
+    op_meta = scene_meta.get("openings", {})
     openings: list[OpeningGeometry] = []
     for op in measurements.get("openings", []):
         w = wall_map.get(op["wall_id"])
         if w is None:
             continue
+        style = str(op_meta.get(op["opening_id"], {}).get("style", "standard"))
         openings.append(
             OpeningGeometry(
                 opening_id=op["opening_id"],
@@ -1177,11 +1277,31 @@ def rebuild_artifacts_from_scaled_measurements(
                 center_xyz=(float(op["center_xyz"][0]), float(op["center_xyz"][1]), float(op["center_xyz"][2])),
                 inward_normal=w.inward_normal,
                 tangent=w.tangent,
+                style=style,
             )
         )
 
+    furn_meta = scene_meta.get("furniture", {})
+    r = float(ratio)
     furniture: list[FurnitureGeometry] = []
     for f in measurements.get("furniture", []):
+        fm = furn_meta.get(f["object_id"], {})
+        dom_col_raw = fm.get("dominant_color_rgb", [145, 138, 128])
+        dom_col = (int(dom_col_raw[0]), int(dom_col_raw[1]), int(dom_col_raw[2]))
+        scaled_parts: list[FurniturePartMesh] = []
+        for p in fm.get("parts", []):
+            off = p["offset_xyz"]
+            sz = p["size_xyz"]
+            col = p["color_rgb"]
+            scaled_parts.append(
+                FurniturePartMesh(
+                    offset_xyz=(float(off[0]) * r, float(off[1]) * r, float(off[2]) * r),
+                    size_xyz=(max(float(sz[0]) * r, 0.01), max(float(sz[1]) * r, 0.01), max(float(sz[2]) * r, 0.01)),
+                    color_rgb=(int(col[0]), int(col[1]), int(col[2])),
+                    roughness=float(p.get("roughness", 0.72)),
+                    metallic=float(p.get("metallic", 0.04)),
+                )
+            )
         furniture.append(
             FurnitureGeometry(
                 object_id=f["object_id"],
@@ -1191,6 +1311,8 @@ def rebuild_artifacts_from_scaled_measurements(
                 dimensions_xyz=(float(f["dimensions_xyz"][0]), float(f["dimensions_xyz"][1]), float(f["dimensions_xyz"][2])),
                 yaw_rad=float(f["yaw_rad"]),
                 confidence=float(f["confidence"]),
+                dominant_color_rgb=dom_col,
+                parts=scaled_parts,
             )
         )
 
@@ -1224,6 +1346,8 @@ def rebuild_artifacts_from_scaled_measurements(
         pbr_maps_generated=bool(surface_maps),
     )
 
+    # Persist updated scaled metadata so repeated /calibrate-scale calls compound accurately
+    _save_scene_metadata(scene, meta_path)
     _export_room_glb(scene, artifacts_dir / "room.glb", measurements)
     _export_room_ply(cloud, artifacts_dir / "room.ply")
     _export_room_usdz(scene, artifacts_dir / "room.usdz")
