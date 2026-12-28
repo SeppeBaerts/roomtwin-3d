@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
 import {
   ApiError,
   apiClient,
@@ -8,6 +8,7 @@ import {
 } from './api/client';
 import { FloorplanPanel } from './components/FloorplanPanel';
 import { FpvTouchControls } from './components/FpvTouchControls';
+import { CloseIcon, SplitGripIcon } from './components/Icons';
 import { LeftCaptureDrawer } from './components/LeftCaptureDrawer';
 import { MobileSummaryCard } from './components/MobileSummaryCard';
 import { OnboardingScreen } from './components/OnboardingScreen';
@@ -38,11 +39,18 @@ import {
   extractSnapCandidates,
   polygonBoundsXZ,
 } from './utils/geometry';
-import { formatStageLabel } from './utils/units';
+import { formatLength, formatStageLabel } from './utils/units';
 import { RoomSceneManager } from './viewer/RoomSceneManager';
+
+const QUICK_RENDER_MODES: Array<{ id: RenderMode; label: string }> = [
+  { id: 'pbr', label: 'PBR' },
+  { id: 'pointcloud', label: 'Point Cloud' },
+  { id: 'clay', label: 'Clay' },
+];
 
 export function App() {
   const canvasHostRef = useRef<HTMLDivElement>(null);
+  const viewportStageRef = useRef<HTMLDivElement>(null);
   const viewerRef = useRef<RoomSceneManager | null>(null);
   const subscriptionRef = useRef<(() => void) | null>(null);
   const lastFailedActionRef = useRef<(() => void) | null>(null);
@@ -65,10 +73,11 @@ export function App() {
   const [cameraMode, setCameraMode] = useState<CameraMode>('dollhouse');
   const [renderMode, setRenderMode] = useState<RenderMode>('pbr');
   const [lighting, setLighting] = useState<LightingAtmosphere>('daylight');
-  const [exposure, setExposure] = useState(1.1);
+  const [exposure, setExposure] = useState(1.08);
   const [ceilingCutaway, setCeilingCutaway] = useState(true);
   const [showWallLabels, setShowWallLabels] = useState(true);
   const [unitSystem, setUnitSystem] = useState<UnitSystem>('metric');
+  const [tourActive, setTourActive] = useState(false);
 
   const [measureActive, setMeasureActive] = useState(false);
   const [snapToCorners, setSnapToCorners] = useState(true);
@@ -80,6 +89,7 @@ export function App() {
   const [photoOverlayStyle, setPhotoOverlayStyle] = useState<PhotoOverlayStyle>('crossfade');
   const [photoOpacity, setPhotoOpacity] = useState(0.45);
   const [photoWipePct, setPhotoWipePct] = useState(50);
+  const [draggingWipe, setDraggingWipe] = useState(false);
 
   const [projectedLabels, setProjectedLabels] = useState<ProjectedLabel[]>([]);
   const [viewerError, setViewerError] = useState<string | null>(null);
@@ -97,11 +107,21 @@ export function App() {
     [activeSession],
   );
   const activePhotoFrame = useMemo(
-    () => photoFrames.find((f) => f.frame_id === activePhotoFrameId) ?? photoFrames[0] ?? null,
+    () =>
+      photoFrames.find((f) => f.frame_id === activePhotoFrameId) ??
+      photoFrames.find((f) => f.frame_id === 'frame_001') ??
+      photoFrames[1] ??
+      photoFrames[0] ??
+      null,
     [photoFrames, activePhotoFrameId],
   );
 
   const measurements = activeSession?.measurements ?? null;
+
+  const selectedFurniture = useMemo(
+    () => measurements?.furniture.find((item) => item.mesh_node_name === selectedEntity) ?? null,
+    [measurements, selectedEntity],
+  );
 
   const stopSubscription = useCallback(() => {
     if (subscriptionRef.current) {
@@ -195,6 +215,7 @@ export function App() {
       },
       onPendingPointChange: (pt) => setPendingPointA(pt),
       onProjectedLabelsChange: (labels) => setProjectedLabels(labels),
+      onTourStateChange: (active) => setTourActive(active),
       onLoadStateChange: (state) => {
         setViewerError(state.error);
       },
@@ -277,9 +298,12 @@ export function App() {
   const applyCompletedSession = useCallback((result: ReconstructionResult) => {
     setActiveSession(result);
     setReconstructing(false);
+    setTourActive(false);
     setAnnotations(result.measurements?.annotations ?? []);
     const frames = result.artifacts?.preview_frames ?? [];
-    setActivePhotoFrameId(frames[0]?.frame_id ?? null);
+    const preferredFrame =
+      frames.find((f) => f.frame_id === 'frame_001') ?? frames[1] ?? frames[0] ?? null;
+    setActivePhotoFrameId(preferredFrame?.frame_id ?? null);
     if (result.measurements) {
       const b = polygonBoundsXZ(result.measurements.floor_polygon_xz);
       setCameraXZ([b.centerX, b.centerZ]);
@@ -297,6 +321,55 @@ export function App() {
     }
     void refreshSessions();
   }, [refreshSessions]);
+
+  const handleToggleTour = useCallback(() => {
+    if (tourActive) {
+      viewerRef.current?.stopGuidedTour();
+      setTourActive(false);
+    } else {
+      setCameraMode('fpv');
+      setMeasureActive(false);
+      const started = viewerRef.current?.startGuidedTour() ?? false;
+      setTourActive(Boolean(started));
+    }
+  }, [tourActive]);
+
+  const updateWipeFromClientX = useCallback((clientX: number) => {
+    const stage = viewportStageRef.current;
+    if (!stage) return;
+    const rect = stage.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const pct = Math.round(Math.max(0, Math.min(100, ((clientX - rect.left) / rect.width) * 100)));
+    setPhotoWipePct(pct);
+  }, []);
+
+  const handleWipePointerDown = useCallback(
+    (e: ReactPointerEvent<HTMLDivElement>) => {
+      e.preventDefault();
+      e.stopPropagation();
+      e.currentTarget.setPointerCapture?.(e.pointerId);
+      setDraggingWipe(true);
+      updateWipeFromClientX(e.clientX);
+    },
+    [updateWipeFromClientX],
+  );
+
+  const handleWipePointerMove = useCallback(
+    (e: ReactPointerEvent<HTMLDivElement>) => {
+      if (!draggingWipe) return;
+      e.preventDefault();
+      e.stopPropagation();
+      updateWipeFromClientX(e.clientX);
+    },
+    [draggingWipe, updateWipeFromClientX],
+  );
+
+  const handleWipePointerUp = useCallback((e: ReactPointerEvent<HTMLDivElement>) => {
+    if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+    setDraggingWipe(false);
+  }, []);
 
   const trackSession = useCallback(
     (initial: ReconstructionResult) => {
@@ -565,7 +638,7 @@ export function App() {
           />
 
           <section className="viewport-frame" aria-label="3D room viewport">
-            <div className="viewport-stage">
+            <div className="viewport-stage" ref={viewportStageRef}>
               <div className="webgl-canvas-host" ref={canvasHostRef} />
 
               {cameraMode === 'photo' && activePhotoFrame ? (
@@ -591,10 +664,32 @@ export function App() {
 
               {cameraMode === 'photo' && activePhotoFrame && photoOverlayStyle === 'split' ? (
                 <div
-                  className="photo-wipe-divider"
+                  role="slider"
+                  tabIndex={0}
+                  aria-label="Drag to adjust photo split wipe"
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  aria-valuenow={photoWipePct}
+                  className={`photo-wipe-divider ${draggingWipe ? 'is-dragging' : ''}`}
                   style={{ left: `${photoWipePct}%` }}
-                  aria-hidden="true"
-                />
+                  onPointerDown={handleWipePointerDown}
+                  onPointerMove={handleWipePointerMove}
+                  onPointerUp={handleWipePointerUp}
+                  onPointerCancel={handleWipePointerUp}
+                  onKeyDown={(e) => {
+                    if (e.key === 'ArrowLeft') {
+                      e.preventDefault();
+                      setPhotoWipePct((p) => Math.max(0, p - 5));
+                    } else if (e.key === 'ArrowRight') {
+                      e.preventDefault();
+                      setPhotoWipePct((p) => Math.min(100, p + 5));
+                    }
+                  }}
+                >
+                  <span className="photo-wipe-handle" aria-hidden="true">
+                    <SplitGripIcon width={14} height={14} />
+                  </span>
+                </div>
               ) : null}
 
               <ViewportOverlays labels={cameraMode === 'topdown' ? [] : projectedLabels} />
@@ -613,7 +708,10 @@ export function App() {
                   unitSystem={unitSystem}
                   cameraXZ={cameraXZ}
                   selectedEntity={selectedEntity}
-                  onSelectEntity={handleSelectEntity}
+                  onSelectEntity={(nodeName) => {
+                    setSelectedEntity(nodeName);
+                    viewerRef.current?.selectEntity(nodeName, false);
+                  }}
                   onTeleportXZ={handleTeleportXZ}
                 />
               ) : null}
@@ -662,6 +760,37 @@ export function App() {
                 </div>
               ) : null}
 
+              {selectedFurniture && cameraMode !== 'photo' ? (
+                <div
+                  className="furniture-inspect-card"
+                  role="region"
+                  aria-label="Selected furniture details"
+                >
+                  <div className="furniture-inspect-body">
+                    <div className="furniture-inspect-title-row">
+                      <span className="furniture-inspect-name">{selectedFurniture.label}</span>
+                      <span className="furniture-inspect-cat">{selectedFurniture.category}</span>
+                    </div>
+                    <span className="furniture-inspect-dims mono-value">
+                      {formatLength(selectedFurniture.dimensions_xyz[0], unitSystem)} x{' '}
+                      {formatLength(selectedFurniture.dimensions_xyz[2], unitSystem)} x{' '}
+                      {formatLength(selectedFurniture.dimensions_xyz[1], unitSystem)}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    className="icon-btn icon-btn-sm"
+                    aria-label="Dismiss furniture details"
+                    onClick={() => {
+                      setSelectedEntity(null);
+                      viewerRef.current?.selectEntity(null, false);
+                    }}
+                  >
+                    <CloseIcon width={13} height={13} />
+                  </button>
+                </div>
+              ) : null}
+
               {cameraMode === 'fpv' && activeSession?.status === 'completed' ? (
                 <FpvTouchControls
                   onStep={(fwd, right) => viewerRef.current?.stepMove(fwd, right)}
@@ -671,7 +800,7 @@ export function App() {
               {cameraMode === 'photo' && photoFrames.length > 0 ? (
                 <PhotoOverlayBar
                   frames={photoFrames}
-                  activeFrameId={activePhotoFrameId}
+                  activeFrameId={activePhotoFrame?.frame_id ?? activePhotoFrameId}
                   onSelectFrame={handleSelectPhotoFrame}
                   overlayStyle={photoOverlayStyle}
                   onOverlayStyleChange={setPhotoOverlayStyle}
@@ -685,11 +814,48 @@ export function App() {
               {activeSession?.status === 'completed' &&
               cameraMode !== 'topdown' &&
               cameraMode !== 'photo' ? (
-                <div className="viewport-hud-pill" aria-hidden="true">
-                  <span>{cameraMode === 'fpv' ? 'Walkthrough 1.65 m' : 'Dollhouse 3D'}</span>
-                  <span className="hud-sep">|</span>
-                  <span>{renderMode.toUpperCase()}</span>
-                </div>
+                <>
+                  {!selectedFurniture ? (
+                    <div className="viewport-hud-pill" aria-hidden="true">
+                      <span>{cameraMode === 'fpv' ? 'Walkthrough 1.58 m' : 'Dollhouse 3D'}</span>
+                      <span className="hud-sep">|</span>
+                      <span>{renderMode.toUpperCase()}</span>
+                    </div>
+                  ) : null}
+
+                  <div
+                    className="viewport-quick-controls"
+                    role="toolbar"
+                    aria-label="Quick immersion and render controls"
+                  >
+                    <button
+                      type="button"
+                      className={`viewport-quick-pill ${tourActive ? 'is-active' : ''}`}
+                      aria-pressed={tourActive}
+                      onClick={handleToggleTour}
+                    >
+                      {tourActive ? 'Stop Tour' : 'Play Tour'}
+                    </button>
+
+                    <div
+                      className="viewport-render-pill-group"
+                      role="group"
+                      aria-label="Quick render mode"
+                    >
+                      {QUICK_RENDER_MODES.map((m) => (
+                        <button
+                          key={m.id}
+                          type="button"
+                          aria-pressed={renderMode === m.id}
+                          className={`viewport-render-btn ${renderMode === m.id ? 'is-active' : ''}`}
+                          onClick={() => setRenderMode(m.id)}
+                        >
+                          {m.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </>
               ) : null}
             </div>
           </section>
@@ -699,8 +865,8 @@ export function App() {
             cameraMode={cameraMode}
             onCameraModeChange={(mode) => {
               setCameraMode(mode);
-              if (mode === 'photo' && activePhotoFrameId) {
-                viewerRef.current?.setPhotoFrame(activePhotoFrameId);
+              if (mode === 'photo' && (activePhotoFrame?.frame_id ?? activePhotoFrameId)) {
+                viewerRef.current?.setPhotoFrame(activePhotoFrame?.frame_id ?? activePhotoFrameId);
               }
             }}
             unitSystem={unitSystem}
@@ -708,6 +874,10 @@ export function App() {
             onOpenDetails={() => {
               setLeftOpen(false);
               setRightOpen(true);
+            }}
+            onOpenScaleCalibration={() => {
+              setCalibrateError(null);
+              setCalibrateOpen(true);
             }}
           />
 
@@ -720,6 +890,7 @@ export function App() {
             sessionTitle={activeSession?.name}
             qualityMetrics={activeSession?.quality_metrics}
             unitSystem={unitSystem}
+            onUnitSystemChange={setUnitSystem}
             selectedEntity={selectedEntity}
             onSelectEntity={handleSelectEntity}
             renderMode={renderMode}

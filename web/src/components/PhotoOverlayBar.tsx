@@ -54,7 +54,7 @@ export function PhotoOverlayBar({
 
         {overlayStyle === 'crossfade' ? (
           <label className="photo-slider-label">
-            <span>Photo Opacity</span>
+            <span>Opacity</span>
             <input
               type="range"
               min={0}
@@ -67,7 +67,7 @@ export function PhotoOverlayBar({
           </label>
         ) : (
           <label className="photo-slider-label">
-            <span>Wipe Position</span>
+            <span>Wipe</span>
             <input
               type="range"
               min={0}
@@ -80,14 +80,15 @@ export function PhotoOverlayBar({
           </label>
         )}
 
-        <span className="photo-fov-readout mono-muted">
+        <span className="photo-fov-readout desktop-only-inline mono-muted">
           VFOV {vfov.toFixed(1)} deg | {activeFrame.intrinsics.width}x{activeFrame.intrinsics.height}
         </span>
       </div>
 
       <div className="photo-frame-strip" role="listbox" aria-label="Captured camera frames">
-        {frames.map((frame) => {
+        {frames.map((frame, idx) => {
           const selected = frame.frame_id === activeFrame.frame_id;
+          const shotLabel = `Shot ${idx + 1}`;
           return (
             <button
               key={frame.frame_id}
@@ -96,10 +97,10 @@ export function PhotoOverlayBar({
               aria-selected={selected}
               className={`photo-thumb-btn ${selected ? 'is-active' : ''}`}
               onClick={() => onSelectFrame(frame.frame_id)}
-              title={frame.frame_id}
+              title={`${shotLabel} (${frame.frame_id})`}
             >
-              <img src={resolveApiUrl(frame.image_url)} alt={frame.frame_id} loading="lazy" />
-              <span className="mono-muted">{frame.frame_id}</span>
+              <img src={resolveApiUrl(frame.image_url)} alt="" loading="lazy" />
+              <span className="mono-muted">{shotLabel}</span>
             </button>
           );
         })}

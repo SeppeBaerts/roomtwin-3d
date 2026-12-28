@@ -2,10 +2,13 @@ import { describe, expect, it } from 'vitest';
 import type { RoomMeasurements, Vec2 } from '../types/contracts';
 import {
   clampPointInsidePolygonXZ,
+  clampProjectedLabel,
+  computeHeroFpvViewpoints,
   computeLocalMeasurement,
   computeMatchedVerticalFovDeg,
   computePolygonCentroidXZ,
   computeVerticalFovDeg,
+  distanceToFurnitureFootprintXZ,
   extractSnapCandidates,
   isPointInPolygonXZ,
   kelvinToHexColor,
@@ -255,5 +258,48 @@ describe('3D geometry and camera math utilities', () => {
     const coolB = cool6500 & 255;
     expect(warmR).toBe(255);
     expect(warmB).toBeLessThan(coolB);
+  });
+
+  it('selects obstacle-aware hero FPV corner viewpoints clear of furniture and walls', () => {
+    const m = makeSampleMeasurements();
+    // Add a tall refrigerator/cabinet blocking one corner
+    m.furniture.push({
+      object_id: 'furniture_fridge_0',
+      label: 'Tall Fridge',
+      category: 'appliance',
+      mesh_node_name: 'furniture_fridge_0',
+      center_xyz: [-1.8, 1.0, 1.3],
+      dimensions_xyz: [0.9, 2.0, 0.85],
+      yaw_rad: 0,
+      confidence: 0.95,
+    });
+
+    const viewpoints = computeHeroFpvViewpoints(m, 1.58);
+    expect(viewpoints.length).toBeGreaterThanOrEqual(2);
+
+    const hero = viewpoints[0];
+    expect(hero.position[1]).toBeCloseTo(1.58, 3);
+    expect(isPointInPolygonXZ(hero.position[0], hero.position[2], m.floor_polygon_xz)).toBe(true);
+
+    // Every selected viewpoint must stay >= 0.55 m clear of every furniture footprint
+    for (const vp of viewpoints) {
+      for (const item of m.furniture) {
+        const clearance = distanceToFurnitureFootprintXZ(vp.position[0], vp.position[2], item);
+        expect(clearance).toBeGreaterThanOrEqual(0.55 - 1e-6);
+      }
+    }
+  });
+
+  it('clamps projected labels strictly inside viewport edge padding', () => {
+    const leftEdge = clampProjectedLabel(-15, 200, 360, 520, 36, 24);
+    expect(leftEdge.x).toBeGreaterThanOrEqual(20);
+    expect(leftEdge.x).toBeLessThanOrEqual(340);
+
+    const rightEdge = clampProjectedLabel(390, 540, 360, 520, 36, 24);
+    expect(rightEdge.x).toBeLessThanOrEqual(340);
+    expect(rightEdge.y).toBeLessThanOrEqual(500);
+
+    const topEdge = clampProjectedLabel(180, -8, 360, 520, 36, 24);
+    expect(topEdge.y).toBeGreaterThanOrEqual(20);
   });
 });

@@ -152,13 +152,13 @@ export function OnboardingScreen({
           </p>
 
           <div
-            className="calm-pill-group"
+            className="calm-pill-group capture-mode-toggle"
             role="group"
             aria-label="Capture sensor mode"
           >
             <button
               type="button"
-              className={`calm-pill-btn ${captureMode === 'lidar_rgbd' ? 'is-active' : ''}`}
+              className={`calm-pill-btn mode-toggle-btn ${captureMode === 'lidar_rgbd' ? 'is-active' : ''}`}
               aria-pressed={captureMode === 'lidar_rgbd'}
               onClick={() => setCaptureMode('lidar_rgbd')}
             >
@@ -166,7 +166,7 @@ export function OnboardingScreen({
             </button>
             <button
               type="button"
-              className={`calm-pill-btn ${captureMode === 'rgb_only' ? 'is-active' : ''}`}
+              className={`calm-pill-btn mode-toggle-btn ${captureMode === 'rgb_only' ? 'is-active' : ''}`}
               aria-pressed={captureMode === 'rgb_only'}
               onClick={() => setCaptureMode('rgb_only')}
             >

@@ -23,6 +23,9 @@ vi.mock('../viewer/RoomSceneManager', () => ({
     setPhotoFrame = vi.fn();
     teleportTo = vi.fn();
     stepMove = vi.fn();
+    startGuidedTour = vi.fn().mockReturnValue(true);
+    stopGuidedTour = vi.fn();
+    isTourActive = vi.fn().mockReturnValue(false);
     dispose = vi.fn();
   },
 }));
@@ -127,6 +130,12 @@ const COMPLETED_SESSION: ReconstructionResult = {
         image_url: '/api/sessions/ses_living_01/artifacts/frames/frame_000.jpg',
         intrinsics: { width: 640, height: 480, fx: 525, fy: 525, cx: 320, cy: 240 },
         pose_c2w_4x4: [1, 0, 0, 0, 0, 1, 0, 1.5, 0, 0, 1, 1.4, 0, 0, 0, 1],
+      },
+      {
+        frame_id: 'frame_001',
+        image_url: '/api/sessions/ses_living_01/artifacts/frames/frame_001.jpg',
+        intrinsics: { width: 640, height: 480, fx: 525, fy: 525, cx: 320, cy: 240 },
+        pose_c2w_4x4: [1, 0, 0, 0.5, 0, 1, 0, 1.5, 0, 0, 1, 1.2, 0, 0, 0, 1],
       },
     ],
   },
@@ -320,37 +329,77 @@ describe('RoomTwin 3D Studio App', () => {
     await user.click(screen.getByRole('button', { name: 'Reconstruct 3D Room' }));
 
     await waitFor(() => {
-      expect(screen.getAllByText('22.68 m2').length).toBeGreaterThanOrEqual(1);
+      expect(screen.getAllByText('22.68 m\u00b2').length).toBeGreaterThanOrEqual(1);
       expect(screen.getByText('North Wall')).toBeInTheDocument();
       expect(screen.getByText('Sectional Sofa')).toBeInTheDocument();
     });
+
+    // Verify phone topbar desktop-only controls carry desktop-only-control class
+    const topbar = document.querySelector('.studio-topbar');
+    expect(topbar).not.toBeNull();
+    expect(topbar?.querySelector('.unit-toggle')).toHaveClass('desktop-only-control');
+    expect(topbar?.querySelector('.mobile-header-pills')).not.toBeNull();
+
+    // Verify uncalibrated scale warning pill renders in MobileSummaryCard
+    const uncalPill = screen.getByRole('button', { name: /Approx\. scale/i });
+    expect(uncalPill).toBeInTheDocument();
+
+    // Verify Guided Room Tour toggles Play Tour <-> Stop Tour
+    const tourBtn = screen.getByRole('button', { name: 'Play Tour' });
+    await user.click(tourBtn);
+    expect(screen.getByRole('button', { name: 'Stop Tour' })).toHaveAttribute('aria-pressed', 'true');
+    await user.click(screen.getByRole('button', { name: 'Stop Tour' }));
+    expect(screen.getByRole('button', { name: 'Play Tour' })).toHaveAttribute('aria-pressed', 'false');
+
+    // Verify Quick Render switcher switches to Point Cloud
+    const quickPcBtn = screen.getByRole('button', { name: 'Point Cloud' });
+    await user.click(quickPcBtn);
+    expect(quickPcBtn).toHaveAttribute('aria-pressed', 'true');
+
+    // Verify Tap-to-Inspect Furniture Mini-Card appears on furniture selection and dismisses cleanly
+    await user.click(screen.getByText('Sectional Sofa'));
+    const furnCard = screen.getByRole('region', { name: 'Selected furniture details' });
+    expect(furnCard).toHaveTextContent('Sectional Sofa');
+    expect(furnCard).toHaveTextContent('2.40 m x 0.95 m x 0.84 m');
+    await user.click(screen.getByRole('button', { name: 'Dismiss furniture details' }));
+    expect(screen.queryByRole('region', { name: 'Selected furniture details' })).not.toBeInTheDocument();
 
     // Verify iOS Quick Look AR link uses rel="ar"
     const iosArLink = screen.getByRole('link', { name: 'View in AR (iOS)' });
     expect(iosArLink).toHaveAttribute('rel', 'ar');
 
     // Toggle unit system from Metric m to Imperial ft
-    await user.click(screen.getByRole('button', { name: 'Imperial ft' }));
-    expect(screen.getAllByText('244.1 ft2').length).toBeGreaterThanOrEqual(1);
+    await user.click(screen.getAllByRole('button', { name: 'Imperial ft' })[0]);
+    expect(screen.getAllByText('244.1 ft\u00b2').length).toBeGreaterThanOrEqual(1);
 
-    // Switch to Floorplan view and verify interactive SVG blueprint renders
+    // Switch to Floorplan view and verify interactive SVG blueprint renders with touch-friendly copy
     await user.click(screen.getAllByRole('tab', { name: 'Floorplan' })[0]);
     expect(screen.getByRole('region', { name: '2D Metric Floorplan' })).toBeInTheDocument();
+    expect(screen.getByText(/Tap room to move/)).toBeInTheDocument();
     expect(screen.getByRole('img', { name: 'Interactive metric room floorplan' })).toBeInTheDocument();
 
-    // Switch to Photo Match view and verify opacity slider appears
+    // Switch to Photo Match view, verify Shot 2 (frame_001) default and draggable Split Wipe handle
     await user.click(screen.getByRole('tab', { name: 'Photo Match' }));
     expect(screen.getByRole('region', { name: 'Photo to 3D alignment controls' })).toBeInTheDocument();
     expect(screen.getByText(/VFOV 49.1 deg/)).toBeInTheDocument();
+    expect(screen.getByRole('option', { name: 'Shot 2' })).toHaveAttribute('aria-selected', 'true');
 
-    // Open Scale Calibration modal and apply known wall distance
-    await user.click(screen.getByRole('button', { name: 'Calibrate Scale' }));
+    await user.click(screen.getByRole('button', { name: 'Split Wipe' }));
+    const wipeHandle = screen.getByRole('slider', { name: 'Drag to adjust photo split wipe' });
+    expect(wipeHandle).toHaveAttribute('aria-valuenow', '50');
+    wipeHandle.focus();
+    await user.keyboard('{ArrowRight}');
+    expect(wipeHandle).toHaveAttribute('aria-valuenow', '55');
+
+    // Open Scale Calibration modal via uncalibrated mobile pill and apply known wall distance
+    await user.click(uncalPill);
     const distInput = screen.getByLabelText(/True Distance/i);
     await user.type(distInput, '17.7');
     await user.click(screen.getByRole('button', { name: 'Apply Calibration' }));
 
     await waitFor(() => {
       expect(screen.getByText(/\+\/- 1\.10 in/)).toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: /Approx\. scale/i })).not.toBeInTheDocument();
     });
   });
 

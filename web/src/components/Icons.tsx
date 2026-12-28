@@ -140,3 +140,12 @@ export function BrandMarkIcon(props: IconProps) {
     </svg>
   );
 }
+
+export function SplitGripIcon(props: IconProps) {
+  return (
+    <svg {...baseProps} {...props} viewBox="0 0 24 24">
+      <polyline points="8 7 3 12 8 17" />
+      <polyline points="16 7 21 12 16 17" />
+    </svg>
+  );
+}

@@ -64,8 +64,7 @@ export function FloorplanPanel({
         <div className="floorplan-title-group">
           <span className="section-label">2D Metric Blueprint</span>
           <span className="mono-muted">
-            {formatArea(measurements.summary.floor_area_m2, unitSystem)} | Click interior to
-            teleport
+            {formatArea(measurements.summary.floor_area_m2, unitSystem)} {'\u00b7'} Tap room to move
           </span>
         </div>
 
@@ -95,7 +94,7 @@ export function FloorplanPanel({
             <div className="zoom-controls">
               <button
                 type="button"
-                className="icon-btn icon-btn-sm"
+                className="icon-btn icon-btn-sm floorplan-zoom-btn"
                 aria-label="Zoom out floorplan"
                 onClick={() => setZoom((z) => Math.max(0.6, Number((z - 0.2).toFixed(2))))}
               >
@@ -104,7 +103,7 @@ export function FloorplanPanel({
               <span className="mono-muted">{Math.round(zoom * 100)}%</span>
               <button
                 type="button"
-                className="icon-btn icon-btn-sm"
+                className="icon-btn icon-btn-sm floorplan-zoom-btn"
                 aria-label="Zoom in floorplan"
                 onClick={() => setZoom((z) => Math.min(2.6, Number((z + 0.2).toFixed(2))))}
               >
@@ -112,7 +111,7 @@ export function FloorplanPanel({
               </button>
               <button
                 type="button"
-                className="icon-btn icon-btn-sm"
+                className="icon-btn icon-btn-sm floorplan-zoom-btn"
                 aria-label="Reset floorplan zoom"
                 onClick={() => setZoom(1)}
               >
@@ -174,6 +173,13 @@ export function FloorplanPanel({
               const [wx, , wz] = item.dimensions_xyz;
               const deg = (item.yaw_rad * 180) / Math.PI;
               const isSelected = selectedEntity === item.mesh_node_name;
+              const fontSize = Math.min(0.15, Math.max(0.085, Math.min(wx, wz) * 0.22));
+              const maxChars = Math.max(3, Math.floor((wx * 0.86) / (fontSize * 0.62)));
+              const rawText = item.category || item.label;
+              const fittedText =
+                rawText.length > maxChars
+                  ? `${rawText.slice(0, Math.max(2, maxChars - 1))}.`
+                  : rawText;
               return (
                 <g
                   key={item.object_id}
@@ -196,13 +202,13 @@ export function FloorplanPanel({
                   />
                   <text
                     x={0}
-                    y={0.05}
+                    y={fontSize * 0.34}
                     textAnchor="middle"
                     fill="#6e6a63"
-                    fontSize={0.16}
+                    fontSize={fontSize}
                     fontFamily="ui-monospace, SFMono-Regular, monospace"
                   >
-                    {item.category}
+                    {fittedText}
                   </text>
                 </g>
               );
@@ -215,8 +221,10 @@ export function FloorplanPanel({
               const mz = (z1 + z2) * 0.5;
               const nx = wall.inward_normal[0];
               const nz = wall.inward_normal[2];
-              const lx = mx - nx * 0.36;
-              const lz = mz - nz * 0.36;
+              const isVerticalWall = Math.abs(nx) > Math.abs(nz);
+              const outwardOffset = isVerticalWall ? 0.64 : 0.4;
+              const lx = mx - nx * outwardOffset;
+              const lz = mz - nz * outwardOffset;
               const isSelected = selectedEntity === wall.mesh_node_name;
               return (
                 <g
@@ -241,7 +249,7 @@ export function FloorplanPanel({
                     y={lz + 0.05}
                     textAnchor="middle"
                     fill={isSelected ? '#8a6234' : '#1c1b19'}
-                    fontSize={0.21}
+                    fontSize={0.2}
                     fontFamily="ui-monospace, SFMono-Regular, monospace"
                   >
                     {formatLength(wall.length_m, unitSystem)}
@@ -261,16 +269,59 @@ export function FloorplanPanel({
               const half = op.width_m * 0.5;
               const cx = op.center_xyz[0];
               const cz = op.center_xyz[2];
+              const p1x = cx - ux * half;
+              const p1z = cz - uz * half;
+              const p2x = cx + ux * half;
+              const p2z = cz + uz * half;
+
+              if (op.opening_type === 'door') {
+                const nx = wall.inward_normal[0];
+                const nz = wall.inward_normal[2];
+                const r = op.width_m;
+                // Hinge at p1, leaf swings inward along inward_normal
+                const tipX = p1x + nx * r;
+                const tipZ = p1z + nz * r;
+                // Determine sweep flag using 2D cross product of (p2-p1) and (tip-p1)
+                const cross = (p2x - p1x) * (tipZ - p1z) - (p2z - p1z) * (tipX - p1x);
+                const sweep = cross >= 0 ? 1 : 0;
+                return (
+                  <g key={op.opening_id}>
+                    <line
+                      x1={p1x}
+                      y1={p1z}
+                      x2={p2x}
+                      y2={p2z}
+                      stroke="#f1eee7"
+                      strokeWidth={0.14}
+                    />
+                    <line
+                      x1={p1x}
+                      y1={p1z}
+                      x2={tipX}
+                      y2={tipZ}
+                      stroke="#8a6234"
+                      strokeWidth={0.055}
+                    />
+                    <path
+                      d={`M ${p2x} ${p2z} A ${r} ${r} 0 0 ${sweep} ${tipX} ${tipZ}`}
+                      fill="none"
+                      stroke="#8a6234"
+                      strokeWidth={0.035}
+                      strokeDasharray="0.09 0.06"
+                    />
+                  </g>
+                );
+              }
+
               return (
                 <line
                   key={op.opening_id}
-                  x1={cx - ux * half}
-                  y1={cz - uz * half}
-                  x2={cx + ux * half}
-                  y2={cz + uz * half}
-                  stroke={op.opening_type === 'window' ? '#5e8fa8' : '#8a6234'}
+                  x1={p1x}
+                  y1={p1z}
+                  x2={p2x}
+                  y2={p2z}
+                  stroke="#5e8fa8"
                   strokeWidth={0.14}
-                  strokeDasharray={op.opening_type === 'door' ? '0.16 0.09' : undefined}
                 />
               );
             })}
