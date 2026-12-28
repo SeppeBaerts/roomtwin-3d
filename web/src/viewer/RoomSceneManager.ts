@@ -19,9 +19,14 @@ import type {
 import {
   clampPointInsidePolygonXZ,
   clampProjectedLabel,
+  computeContainedVerticalFovDeg,
+  computeFocusCameraPosition,
   computeHeroFpvViewpoints,
   computeMatchedVerticalFovDeg,
   extractSnapCandidates,
+  getWindowSkyPreset,
+  isPointInPolygonXZ,
+  isWallCutawayFacing,
   kelvinToHexColor,
   parsePoseC2W,
   polygonBoundsXZ,
@@ -130,6 +135,7 @@ export class RoomSceneManager {
   private lightGroup = new THREE.Group();
   private pointCloudGroup = new THREE.Group();
   private measureGroup = new THREE.Group();
+  private snapDotsGroup = new THREE.Group();
   private reticleGroup = new THREE.Group();
   private highlightHelper: THREE.BoxHelper | null = null;
 
@@ -140,6 +146,10 @@ export class RoomSceneManager {
   private semanticNodes = new Map<string, THREE.Object3D>();
   private ceilingNodes: THREE.Object3D[] = [];
   private wallNodes: THREE.Object3D[] = [];
+  private wallNodeById = new Map<string, THREE.Object3D>();
+  private wallAttachments = new Map<string, THREE.Object3D[]>();
+  private wireframeWallIdMap = new Map<THREE.Object3D, string>();
+  private windowSkyMaterials: THREE.MeshStandardMaterial[] = [];
   private floorMeshes: THREE.Mesh[] = [];
   private roomMeshes: THREE.Mesh[] = [];
   private originalMaterials = new Map<THREE.Mesh, OriginalMaterialRecord>();
@@ -157,6 +167,7 @@ export class RoomSceneManager {
   private ceilingHidden = false;
   private showWallLabels = true;
   private unitSystem: UnitSystem = 'metric';
+  private photoFitMode: 'cover' | 'contain' = 'cover';
 
   private sessionId: string | null = null;
   private plyUrl: string | null = null;
@@ -273,6 +284,7 @@ export class RoomSceneManager {
     this.scene.add(this.wireframeOverlayGroup);
     this.scene.add(this.pointCloudGroup);
     this.scene.add(this.measureGroup);
+    this.scene.add(this.snapDotsGroup);
     this.scene.add(this.reticleGroup);
 
     this.buildWelcomeStage();
@@ -746,6 +758,52 @@ export class RoomSceneManager {
         this.lightGroup.add(lamp);
       });
     }
+
+    this.applyWindowSkyMood();
+  }
+
+  private applyWindowSkyMood(): void {
+    if (this.windowSkyMaterials.length === 0) return;
+    const sky = getWindowSkyPreset(this.lighting);
+    this.windowSkyMaterials.forEach((mat) => {
+      mat.emissive.setHex(sky.emissiveHex);
+      mat.emissiveIntensity = sky.emissiveIntensity;
+      mat.color.setHex(sky.colorHex);
+      mat.needsUpdate = true;
+    });
+  }
+
+  private rebuildSnapDots(): void {
+    this.clearGroup(this.snapDotsGroup);
+    if (!this.snapCandidates.length) {
+      this.snapDotsGroup.visible = false;
+      return;
+    }
+    const dotGeo = new THREE.SphereGeometry(0.025, 10, 10);
+    const dotMat = new THREE.MeshBasicMaterial({
+      color: '#e6a84c',
+      transparent: true,
+      opacity: 0.72,
+      depthTest: false,
+    });
+    const dotCandidates = this.snapCandidates.filter(
+      (c) => c.kind === 'corner' || c.kind === 'opening' || c.kind === 'furniture',
+    );
+    dotCandidates.forEach((c) => {
+      const m = new THREE.Mesh(dotGeo, dotMat);
+      m.position.set(c.point[0], c.point[1], c.point[2]);
+      m.renderOrder = 8;
+      this.snapDotsGroup.add(m);
+    });
+    this.updateSnapDotsVisibility();
+  }
+
+  private updateSnapDotsVisibility(): void {
+    this.snapDotsGroup.visible =
+      this.measureActive &&
+      this.snapToCorners &&
+      this.cameraMode !== 'topdown' &&
+      this.cameraMode !== 'photo';
   }
 
   private rebuildContactShadows(): void {
@@ -815,12 +873,26 @@ export class RoomSceneManager {
     this.semanticNodes.clear();
     this.ceilingNodes = [];
     this.wallNodes = [];
+    this.wallNodeById.clear();
+    this.wallAttachments.clear();
+    this.wireframeWallIdMap.clear();
+    this.windowSkyMaterials = [];
     this.floorMeshes = [];
     this.roomMeshes = [];
+    this.clearGroup(this.snapDotsGroup);
 
     this.rebuildLighting();
     this.rebuildContactShadows();
     this.rebuildMeasurementMeshes();
+    this.rebuildSnapDots();
+
+    const attachToWall = (wallId: string, obj: THREE.Object3D) => {
+      const list = this.wallAttachments.get(wallId) ?? [];
+      if (!list.includes(obj)) {
+        list.push(obj);
+        this.wallAttachments.set(wallId, list);
+      }
+    };
 
     const loader = new GLTFLoader();
     try {
@@ -835,15 +907,36 @@ export class RoomSceneManager {
       let vertexCount = 0;
       let triangleCount = 0;
 
-      // Index semantic nodes per CONTRACTS.md Section 3.2
+      const openingToWallId = new Map<string, string>();
+      (this.measurements?.openings ?? []).forEach((op) => {
+        openingToWallId.set(op.opening_id, op.wall_id);
+        openingToWallId.set(op.mesh_node_name, op.wall_id);
+      });
+
+      // Index semantic nodes per CONTRACTS.md Section 3.2 and bind trims/openings to parent walls
       gltf.scene.traverse((obj) => {
         const name = obj.name || '';
-        if (name) {
-          this.semanticNodes.set(name, obj);
-          if (name === 'ceiling' || name.startsWith('ceiling_')) {
-            this.ceilingNodes.push(obj);
-          } else if (name.startsWith('wall_')) {
-            this.wallNodes.push(obj);
+        if (!name) return;
+        this.semanticNodes.set(name, obj);
+        if (name === 'ceiling' || name.startsWith('ceiling_')) {
+          this.ceilingNodes.push(obj);
+        } else if (name.startsWith('wall_')) {
+          this.wallNodes.push(obj);
+          this.wallNodeById.set(name, obj);
+        } else {
+          const capMatch = name.match(/^trim_wall_cap_(\d+)$/);
+          if (capMatch) {
+            attachToWall(`wall_${capMatch[1]}`, obj);
+          } else {
+            const baseMatch = name.match(/^trim_baseboard_(\d+)$/);
+            if (baseMatch) {
+              attachToWall(`wall_${baseMatch[1]}`, obj);
+            } else {
+              const parentWallId = openingToWallId.get(name);
+              if (parentWallId) {
+                attachToWall(parentWallId, obj);
+              }
+            }
           }
         }
       });
@@ -859,6 +952,7 @@ export class RoomSceneManager {
         const isFloor = semanticName === 'floor' || semanticName.startsWith('floor_');
         const isWindow = semanticName.startsWith('window_');
         const isFurniture = semanticName.startsWith('furniture_');
+        const meshNameLower = (obj.name || '').toLowerCase();
 
         if (isFloor) {
           this.floorMeshes.push(obj);
@@ -906,13 +1000,40 @@ export class RoomSceneManager {
               }
             });
 
-            if (isWindow) {
+            const matNameLower = (mat.name || '').toLowerCase();
+            const isGlass =
+              isWindow &&
+              (matNameLower.includes('glass') || (mat.transparent && mat.opacity < 0.9));
+            const isSky =
+              matNameLower.includes('window_sky') ||
+              matNameLower.includes('sky_daylight') ||
+              meshNameLower.includes('window_sky') ||
+              (isWindow &&
+                !isGlass &&
+                mat.emissive.r + mat.emissive.g + mat.emissive.b > 0.05);
+
+            if (isSky) {
+              mat.transparent = false;
+              mat.opacity = 1.0;
+              mat.depthWrite = true;
+              mat.side = THREE.FrontSide;
+              mat.roughness = 0.95;
+              mat.metalness = 0.0;
+              mat.envMapIntensity = 0.1;
+              if (!this.windowSkyMaterials.includes(mat)) {
+                this.windowSkyMaterials.push(mat);
+              }
+            } else if (isGlass) {
               mat.transparent = true;
               mat.opacity = Math.min(mat.opacity, 0.34);
               mat.depthWrite = false;
+              mat.side = THREE.FrontSide;
               mat.roughness = 0.06;
               mat.metalness = 0.12;
               mat.envMapIntensity = 1.5;
+            } else if (isWindow) {
+              // Window casing, mullions, and sill stay solid opaque architectural trim
+              mat.envMapIntensity = 0.28;
             } else if (isCeiling) {
               mat.envMapIntensity = 0.22;
             } else if (isFloor) {
@@ -932,6 +1053,8 @@ export class RoomSceneManager {
           receiveShadow,
         });
       });
+
+      this.applyWindowSkyMood();
 
       this.meshCount = meshCount;
       this.vertexCount = vertexCount;
@@ -981,10 +1104,15 @@ export class RoomSceneManager {
     this.clearGroup(this.wireframeOverlayGroup);
     this.clearGroup(this.pointCloudGroup);
     this.clearGroup(this.measureGroup);
+    this.clearGroup(this.snapDotsGroup);
     this.clearHighlight();
     this.semanticNodes.clear();
     this.ceilingNodes = [];
     this.wallNodes = [];
+    this.wallNodeById.clear();
+    this.wallAttachments.clear();
+    this.wireframeWallIdMap.clear();
+    this.windowSkyMaterials = [];
     this.floorMeshes = [];
     this.roomMeshes = [];
 
@@ -1017,17 +1145,40 @@ export class RoomSceneManager {
 
   private buildWireframeOverlay(): void {
     this.clearGroup(this.wireframeOverlayGroup);
+    this.wireframeWallIdMap.clear();
+    const openingToWallId = new Map<string, string>();
+    (this.measurements?.openings ?? []).forEach((op) => {
+      openingToWallId.set(op.opening_id, op.wall_id);
+      openingToWallId.set(op.mesh_node_name, op.wall_id);
+    });
+
     this.roomMeshes.forEach((mesh) => {
+      const sem = String(mesh.userData.semanticName || '');
       const edges = new THREE.EdgesGeometry(mesh.geometry, 24);
       const lineMat = new THREE.LineBasicMaterial({
-        color: mesh.userData.semanticName?.startsWith('furniture_') ? '#e6a84c' : '#cbd5e1',
+        color: sem.startsWith('furniture_') ? '#e6a84c' : '#cbd5e1',
         transparent: true,
         opacity: 0.72,
       });
       const lines = new THREE.LineSegments(edges, lineMat);
       mesh.updateWorldMatrix(true, false);
       lines.applyMatrix4(mesh.matrixWorld);
-      lines.userData.semanticName = mesh.userData.semanticName;
+      lines.userData.semanticName = sem;
+
+      if (sem.startsWith('wall_')) {
+        this.wireframeWallIdMap.set(lines, sem);
+      } else {
+        const capMatch = sem.match(/^trim_(?:wall_cap|baseboard)_(\d+)$/);
+        if (capMatch) {
+          this.wireframeWallIdMap.set(lines, `wall_${capMatch[1]}`);
+        } else {
+          const parentWallId = openingToWallId.get(sem);
+          if (parentWallId) {
+            this.wireframeWallIdMap.set(lines, parentWallId);
+          }
+        }
+      }
+
       this.wireframeOverlayGroup.add(lines);
     });
     this.wireframeOverlayGroup.visible = this.renderMode === 'wireframe';
@@ -1192,6 +1343,7 @@ export class RoomSceneManager {
       this.callbacks.onPendingPointChange?.(null);
       this.rebuildMeasurementMeshes();
     }
+    this.updateSnapDotsVisibility();
     if (this.renderer) {
       this.renderer.domElement.style.cursor = active ? 'crosshair' : 'grab';
     }
@@ -1199,6 +1351,7 @@ export class RoomSceneManager {
 
   public setSnapToCorners(enabled: boolean): void {
     this.snapToCorners = enabled;
+    this.updateSnapDotsVisibility();
   }
 
   public cancelPendingMeasurement(): void {
@@ -1457,11 +1610,28 @@ export class RoomSceneManager {
     }
   }
 
+  public setPhotoFitMode(fitMode: 'cover' | 'contain'): void {
+    this.photoFitMode = fitMode;
+    if (this.cameraMode === 'photo') {
+      const frame =
+        this.photoFrames.find((f) => f.frame_id === this.activePhotoFrameId) ?? this.photoFrames[0];
+      if (frame) {
+        this.applyPhotoFrameCamera(frame, false);
+      }
+    }
+  }
+
+  private getPhotoFovDeg(frame: CameraViewFrame, vpAspect: number): number {
+    return this.photoFitMode === 'contain'
+      ? computeContainedVerticalFovDeg(frame.intrinsics, vpAspect)
+      : computeMatchedVerticalFovDeg(frame.intrinsics, vpAspect);
+  }
+
   private applyPhotoFrameCamera(frame: CameraViewFrame, animate: boolean): void {
     const parsed = parsePoseC2W(frame.pose_c2w_4x4, 2.5);
     const vpAspect =
       (this.container.clientWidth || 1280) / Math.max(1, this.container.clientHeight || 720);
-    const fovDeg = computeMatchedVerticalFovDeg(frame.intrinsics, vpAspect);
+    const fovDeg = this.getPhotoFovDeg(frame, vpAspect);
     if (animate) {
       this.startCameraAnim(parsed.position, parsed.lookTarget, fovDeg, 450, parsed.quaternion);
     } else {
@@ -1562,10 +1732,6 @@ export class RoomSceneManager {
       const box = new THREE.Box3().setFromObject(node);
       if (!box.isEmpty()) {
         const center = box.getCenter(new THREE.Vector3());
-        const size = box.getSize(new THREE.Vector3());
-        const maxDim = Math.max(size.x, size.y, size.z, 1.0);
-        const offsetDist = maxDim * 1.45 + 1.1;
-        const polygon = this.measurements?.floor_polygon_xz ?? [];
 
         if (this.cameraMode === 'fpv') {
           const dirToCenter = new THREE.Vector3(center.x - this.fpvPos.x, 0, center.z - this.fpvPos.z);
@@ -1576,15 +1742,21 @@ export class RoomSceneManager {
             this.cameraMode = 'dollhouse';
             this.updateControlsMode();
           }
-          const camBounds = polygonBoundsXZ(polygon);
-          const dirX = center.x >= camBounds.centerX ? -0.75 : 0.75;
-          const dirZ = center.z >= camBounds.centerZ ? -0.75 : 0.75;
-          const endPos = new THREE.Vector3(
-            center.x + dirX * offsetDist,
-            Math.max(1.8, center.y + maxDim * 0.65),
-            center.z + dirZ * offsetDist,
+          const focusResult = computeFocusCameraPosition(
+            {
+              minX: box.min.x,
+              minY: box.min.y,
+              minZ: box.min.z,
+              maxX: box.max.x,
+              maxY: box.max.y,
+              maxZ: box.max.z,
+            },
+            nodeName,
+            this.measurements,
           );
-          this.startCameraAnim(endPos, center, 50, 380);
+          const endPos = new THREE.Vector3(...focusResult.camPos);
+          const lookTarget = new THREE.Vector3(...focusResult.lookTarget);
+          this.startCameraAnim(endPos, lookTarget, 50, 380);
         }
       }
     }
@@ -1614,12 +1786,49 @@ export class RoomSceneManager {
     this.ceilingNodes.forEach((node) => {
       node.visible = !shouldHide;
     });
+
+    // Dynamically bind every wall's trim_wall_cap_{i}, trim_baseboard_{i}, and front-wall
+    // window_* / door_* meshes to its parent wall's outward cutaway visibility in Dollhouse mode.
+    const camPos = this.perspectiveCamera.position;
+    const polygon = this.measurements?.floor_polygon_xz ?? [];
+    const camOutside =
+      polygon.length < 3 || !isPointInPolygonXZ(camPos.x, camPos.z, polygon);
+    const cutawayWalls = new Set<string>();
+
+    if (this.cameraMode === 'dollhouse' && this.ceilingCutaway && camOutside) {
+      for (const wall of this.measurements?.walls ?? []) {
+        if (isWallCutawayFacing(wall, [camPos.x, camPos.y, camPos.z])) {
+          cutawayWalls.add(wall.wall_id);
+          cutawayWalls.add(wall.mesh_node_name);
+        }
+      }
+    }
+
+    this.wallNodeById.forEach((node, wallId) => {
+      node.visible = !cutawayWalls.has(wallId);
+    });
+    this.wallAttachments.forEach((attachments, wallId) => {
+      const visible = !cutawayWalls.has(wallId);
+      attachments.forEach((obj) => {
+        obj.visible = visible;
+      });
+    });
+
     this.wireframeOverlayGroup.children.forEach((child) => {
       const sem = String(child.userData.semanticName || '');
       if (sem === 'ceiling' || sem.startsWith('ceiling_')) {
         child.visible = !shouldHide;
+        return;
+      }
+      const ownerWallId = this.wireframeWallIdMap.get(child);
+      if (ownerWallId) {
+        child.visible = !cutawayWalls.has(ownerWallId);
+      } else {
+        child.visible = true;
       }
     });
+
+    this.updateSnapDotsVisibility();
   }
 
   private raycastRoom(clientX: number, clientY: number): THREE.Intersection | null {
@@ -1852,16 +2061,16 @@ export class RoomSceneManager {
             kind: 'pending',
             snapped: this.hoverSnapped,
           });
-        } else {
+        } else if (this.hoverSnapped) {
           labels.push({
             id: 'lbl_snap_hint',
-            text: this.hoverSnapped ? 'Corner Snap' : 'Pick Point A',
+            text: 'Corner Snap',
             subtext: this.hoverSnapLabel ?? undefined,
             x: clamped.x,
             y: clamped.y,
             visible: true,
             kind: 'snap',
-            snapped: this.hoverSnapped,
+            snapped: true,
           });
         }
       }
@@ -1968,7 +2177,7 @@ export class RoomSceneManager {
       const frame =
         this.photoFrames.find((f) => f.frame_id === this.activePhotoFrameId) ?? this.photoFrames[0];
       if (frame) {
-        this.perspectiveCamera.fov = computeMatchedVerticalFovDeg(frame.intrinsics, aspect);
+        this.perspectiveCamera.fov = this.getPhotoFovDeg(frame, aspect);
       }
     }
     this.perspectiveCamera.updateProjectionMatrix();
@@ -2056,6 +2265,9 @@ export class RoomSceneManager {
       }
       if (this.orbitControls) {
         this.orbitControls.target.copy(look);
+      }
+      if (this.cameraMode === 'dollhouse') {
+        this.updateCeilingVisibility();
       }
       if (t >= 1) {
         if (this.cameraMode === 'fpv') {
@@ -2227,6 +2439,7 @@ export class RoomSceneManager {
     this.clearGroup(this.wireframeOverlayGroup);
     this.clearGroup(this.pointCloudGroup);
     this.clearGroup(this.measureGroup);
+    this.clearGroup(this.snapDotsGroup);
     this.clearGroup(this.reticleGroup);
 
     this.sharedPointSpriteTexture?.dispose();

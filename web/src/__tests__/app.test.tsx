@@ -21,6 +21,7 @@ vi.mock('../viewer/RoomSceneManager', () => ({
     cancelPendingMeasurement = vi.fn();
     selectEntity = vi.fn();
     setPhotoFrame = vi.fn();
+    setPhotoFitMode = vi.fn();
     teleportTo = vi.fn();
     stepMove = vi.fn();
     startGuidedTour = vi.fn().mockReturnValue(true);
@@ -321,9 +322,10 @@ describe('RoomTwin 3D Studio App', () => {
       expect(screen.getByText('Master Bedroom')).toBeInTheDocument();
     });
 
-    // Mobile camera input supports rear environment camera capture
+    // Mobile camera input supports rear environment camera capture and shows capture progress pill
     const camInput = screen.getByTestId('mobile-camera-input');
     expect(camInput).toHaveAttribute('capture', 'environment');
+    expect(screen.getByText('0 / 12 recommended shots')).toBeInTheDocument();
 
     // Launch reconstruction from onboarding CTA
     await user.click(screen.getByRole('button', { name: 'Reconstruct 3D Room' }));
@@ -356,17 +358,25 @@ describe('RoomTwin 3D Studio App', () => {
     await user.click(quickPcBtn);
     expect(quickPcBtn).toHaveAttribute('aria-pressed', 'true');
 
-    // Verify Tap-to-Inspect Furniture Mini-Card appears on furniture selection and dismisses cleanly
+    // Verify Tap-to-Inspect Furniture Mini-Card shows nearest clearance and dismisses cleanly
     await user.click(screen.getByText('Sectional Sofa'));
     const furnCard = screen.getByRole('region', { name: 'Selected furniture details' });
     expect(furnCard).toHaveTextContent('Sectional Sofa');
     expect(furnCard).toHaveTextContent('2.40 m x 0.95 m x 0.84 m');
+    expect(furnCard).toHaveTextContent('clearance to');
     await user.click(screen.getByRole('button', { name: 'Dismiss furniture details' }));
     expect(screen.queryByRole('region', { name: 'Selected furniture details' })).not.toBeInTheDocument();
 
-    // Verify iOS Quick Look AR link uses rel="ar"
+    // Verify Download Spec Sheet button and iOS Quick Look AR link
+    expect(screen.getByRole('button', { name: 'Download Spec Sheet' })).toBeInTheDocument();
     const iosArLink = screen.getByRole('link', { name: 'View in AR (iOS)' });
     expect(iosArLink).toHaveAttribute('rel', 'ar');
+
+    // Verify Measure status chip renders bottom-center Pick Point A + Calibrate shortcut when uncalibrated
+    const measureHeaderBtn = screen.getByRole('button', { name: 'Measure' });
+    await user.click(measureHeaderBtn);
+    expect(screen.getByText('Pick Point A')).toBeInTheDocument();
+    await user.click(measureHeaderBtn);
 
     // Toggle unit system from Metric m to Imperial ft
     await user.click(screen.getAllByRole('button', { name: 'Imperial ft' })[0]);
@@ -378,14 +388,22 @@ describe('RoomTwin 3D Studio App', () => {
     expect(screen.getByText(/Tap room to move/)).toBeInTheDocument();
     expect(screen.getByRole('img', { name: 'Interactive metric room floorplan' })).toBeInTheDocument();
 
-    // Switch to Photo Match view, verify Shot 2 (frame_001) default and draggable Split Wipe handle
+    // Switch to Photo Match view, verify Shot 2 (frame_001) default, Fit/Fill toggle, and Split Wipe without redundant slider
     await user.click(screen.getByRole('tab', { name: 'Photo Match' }));
     expect(screen.getByRole('region', { name: 'Photo to 3D alignment controls' })).toBeInTheDocument();
     expect(screen.getByText(/VFOV 49.1 deg/)).toBeInTheDocument();
     expect(screen.getByRole('option', { name: 'Shot 2' })).toHaveAttribute('aria-selected', 'true');
+    const fitBtn = screen.getByRole('button', { name: 'Fit' });
+    const fillBtn = screen.getByRole('button', { name: 'Fill' });
+    expect(fillBtn).toHaveAttribute('aria-pressed', 'true');
+    await user.click(fitBtn);
+    expect(fitBtn).toHaveAttribute('aria-pressed', 'true');
 
     await user.click(screen.getByRole('button', { name: 'Split Wipe' }));
+    expect(screen.queryByText('Wipe')).not.toBeInTheDocument();
     const wipeHandle = screen.getByRole('slider', { name: 'Drag to adjust photo split wipe' });
+    expect(wipeHandle).toHaveTextContent('Photo');
+    expect(wipeHandle).toHaveTextContent('3D Twin');
     expect(wipeHandle).toHaveAttribute('aria-valuenow', '50');
     wipeHandle.focus();
     await user.keyboard('{ArrowRight}');

@@ -9,6 +9,7 @@ import type {
   RoomMeasurements,
   UnitSystem,
 } from '../types/contracts';
+import { downloadSpecSheet } from '../utils/specSheet';
 import {
   formatArea,
   formatDelta,
@@ -16,6 +17,7 @@ import {
   formatLength,
   formatUncertainty,
   formatVolume,
+  formatWallDisplayName,
 } from '../utils/units';
 import { CloseIcon, TrashIcon } from './Icons';
 
@@ -212,7 +214,7 @@ export function RightInspectorDrawer({
                     View in AR (Android)
                   </a>
                   {usdzHref ? (
-                    <a rel="ar" href={usdzHref} className="btn-secondary btn-sm ar-link-btn full-width">
+                    <a rel="ar" href={usdzHref} className="ar-secondary-text-link">
                       View in AR (iOS)
                     </a>
                   ) : null}
@@ -229,7 +231,7 @@ export function RightInspectorDrawer({
                       href={sceneViewerHref}
                       target="_blank"
                       rel="noopener noreferrer"
-                      className="btn-secondary btn-sm ar-link-btn full-width"
+                      className="ar-secondary-text-link"
                     >
                       View in AR (Android)
                     </a>
@@ -237,6 +239,23 @@ export function RightInspectorDrawer({
                 </>
               )}
             </div>
+          ) : null}
+
+          {measurements ? (
+            <button
+              type="button"
+              className="btn-secondary btn-sm full-width spec-sheet-btn"
+              onClick={() =>
+                downloadSpecSheet({
+                  title: sessionTitle ?? measurements.room_id,
+                  measurements,
+                  unitSystem,
+                  qualityMetrics,
+                })
+              }
+            >
+              Download Spec Sheet
+            </button>
           ) : null}
         </section>
       ) : (
@@ -308,8 +327,8 @@ export function RightInspectorDrawer({
                           }
                         }}
                       >
-                        <td title={wall.label ?? wall.wall_id}>
-                          {wall.label ?? formatEntityDisplayName(wall.wall_id)}
+                        <td title={formatWallDisplayName(wall.label, wall.wall_id)}>
+                          {formatWallDisplayName(wall.label, wall.wall_id)}
                         </td>
                         <td className="num">{formatLength(wall.length_m, unitSystem)}</td>
                         <td className="num">{formatArea(wall.area_m2, unitSystem)}</td>

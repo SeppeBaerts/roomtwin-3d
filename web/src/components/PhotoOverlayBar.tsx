@@ -2,6 +2,8 @@ import { resolveApiUrl } from '../api/client';
 import type { CameraViewFrame, PhotoOverlayStyle } from '../types/contracts';
 import { computeVerticalFovDeg } from '../utils/geometry';
 
+export type PhotoFitMode = 'cover' | 'contain';
+
 interface PhotoOverlayBarProps {
   frames: CameraViewFrame[];
   activeFrameId: string | null;
@@ -10,8 +12,8 @@ interface PhotoOverlayBarProps {
   onOverlayStyleChange: (style: PhotoOverlayStyle) => void;
   opacity: number;
   onOpacityChange: (opacity: number) => void;
-  wipePct: number;
-  onWipePctChange: (pct: number) => void;
+  fitMode: PhotoFitMode;
+  onFitModeChange: (mode: PhotoFitMode) => void;
 }
 
 export function PhotoOverlayBar({
@@ -22,8 +24,8 @@ export function PhotoOverlayBar({
   onOverlayStyleChange,
   opacity,
   onOpacityChange,
-  wipePct,
-  onWipePctChange,
+  fitMode,
+  onFitModeChange,
 }: PhotoOverlayBarProps) {
   if (frames.length === 0) return null;
 
@@ -52,6 +54,25 @@ export function PhotoOverlayBar({
           </button>
         </div>
 
+        <div className="segmented-control" role="group" aria-label="Photo framing">
+          <button
+            type="button"
+            className={`segmented-btn photo-fit-btn ${fitMode === 'contain' ? 'is-active' : ''}`}
+            aria-pressed={fitMode === 'contain'}
+            onClick={() => onFitModeChange('contain')}
+          >
+            Fit
+          </button>
+          <button
+            type="button"
+            className={`segmented-btn photo-fit-btn ${fitMode === 'cover' ? 'is-active' : ''}`}
+            aria-pressed={fitMode === 'cover'}
+            onClick={() => onFitModeChange('cover')}
+          >
+            Fill
+          </button>
+        </div>
+
         {overlayStyle === 'crossfade' ? (
           <label className="photo-slider-label">
             <span>Opacity</span>
@@ -65,20 +86,7 @@ export function PhotoOverlayBar({
             />
             <span className="mono-value">{Math.round(opacity * 100)}%</span>
           </label>
-        ) : (
-          <label className="photo-slider-label">
-            <span>Wipe</span>
-            <input
-              type="range"
-              min={0}
-              max={100}
-              step={1}
-              value={wipePct}
-              onChange={(e) => onWipePctChange(Number(e.target.value))}
-            />
-            <span className="mono-value">{wipePct}%</span>
-          </label>
-        )}
+        ) : null}
 
         <span className="photo-fov-readout desktop-only-inline mono-muted">
           VFOV {vfov.toFixed(1)} deg | {activeFrame.intrinsics.width}x{activeFrame.intrinsics.height}
@@ -100,7 +108,7 @@ export function PhotoOverlayBar({
               title={`${shotLabel} (${frame.frame_id})`}
             >
               <img src={resolveApiUrl(frame.image_url)} alt="" loading="lazy" />
-              <span className="mono-muted">{shotLabel}</span>
+              <span className="photo-thumb-label mono-muted">{shotLabel}</span>
             </button>
           );
         })}

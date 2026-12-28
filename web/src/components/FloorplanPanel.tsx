@@ -1,6 +1,6 @@
-import { useState, type MouseEvent } from 'react';
+import { useEffect, useRef, useState, type MouseEvent } from 'react';
 import type { RoomMeasurements, UnitSystem, Vec2 } from '../types/contracts';
-import { isPointInPolygonXZ, polygonBoundsXZ } from '../utils/geometry';
+import { isPointInPolygonXZ, polygonBoundsXZ, shouldShowFloorplanLabel } from '../utils/geometry';
 import { formatArea, formatLength } from '../utils/units';
 import { MinusIcon, PlusIcon, ResetIcon } from './Icons';
 
@@ -25,6 +25,24 @@ export function FloorplanPanel({
 }: FloorplanPanelProps) {
   const [viewKind, setViewKind] = useState<'interactive' | 'artifact'>('interactive');
   const [zoom, setZoom] = useState(1);
+  const wrapRef = useRef<HTMLDivElement>(null);
+  const [wrapSize, setWrapSize] = useState({ width: 340, height: 320 });
+
+  useEffect(() => {
+    const el = wrapRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const update = () => {
+      const w = el.clientWidth;
+      const h = el.clientHeight;
+      if (w > 0 && h > 0) {
+        setWrapSize({ width: w, height: h });
+      }
+    };
+    update();
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
 
   const bounds = polygonBoundsXZ(measurements.floor_polygon_xz);
   const padding = 1.05;
@@ -36,6 +54,7 @@ export function FloorplanPanel({
   const scaleH = viewH / zoom;
   const vbX = bounds.centerX - scaleW * 0.5;
   const vbZ = bounds.centerZ - scaleH * 0.5;
+  const pxPerMeter = Math.min(wrapSize.width / scaleW, wrapSize.height / scaleH);
 
   const polygonPointsStr = measurements.floor_polygon_xz.map(([x, z]) => `${x},${z}`).join(' ');
 
@@ -63,18 +82,18 @@ export function FloorplanPanel({
       <div className="floorplan-toolbar">
         <div className="floorplan-title-group">
           <span className="section-label">2D Metric Blueprint</span>
-          <span className="mono-muted">
+          <span className="floorplan-subtitle mono-muted">
             {formatArea(measurements.summary.floor_area_m2, unitSystem)} {'\u00b7'} Tap room to move
           </span>
         </div>
 
         <div className="floorplan-actions">
           {svgUrl ? (
-            <div className="calm-pill-group" role="group" aria-label="Floorplan source">
+            <div className="calm-pill-group floorplan-source-group" role="group" aria-label="Floorplan source">
               <button
                 type="button"
                 aria-pressed={viewKind === 'interactive'}
-                className={`calm-pill-btn calm-pill-sm ${viewKind === 'interactive' ? 'is-active' : ''}`}
+                className={`calm-pill-btn calm-pill-sm floorplan-source-btn ${viewKind === 'interactive' ? 'is-active' : ''}`}
                 onClick={() => setViewKind('interactive')}
               >
                 Interactive
@@ -82,7 +101,7 @@ export function FloorplanPanel({
               <button
                 type="button"
                 aria-pressed={viewKind === 'artifact'}
-                className={`calm-pill-btn calm-pill-sm ${viewKind === 'artifact' ? 'is-active' : ''}`}
+                className={`calm-pill-btn calm-pill-sm floorplan-source-btn ${viewKind === 'artifact' ? 'is-active' : ''}`}
                 onClick={() => setViewKind('artifact')}
               >
                 Server SVG
@@ -100,7 +119,7 @@ export function FloorplanPanel({
               >
                 <MinusIcon width={13} height={13} />
               </button>
-              <span className="mono-muted">{Math.round(zoom * 100)}%</span>
+              <span className="zoom-readout mono-muted">{Math.round(zoom * 100)}%</span>
               <button
                 type="button"
                 className="icon-btn icon-btn-sm floorplan-zoom-btn"
@@ -122,7 +141,7 @@ export function FloorplanPanel({
         </div>
       </div>
 
-      <div className="floorplan-canvas-wrap">
+      <div className="floorplan-canvas-wrap" ref={wrapRef}>
         {viewKind === 'artifact' && svgUrl ? (
           <img
             src={svgUrl}
@@ -173,13 +192,13 @@ export function FloorplanPanel({
               const [wx, , wz] = item.dimensions_xyz;
               const deg = (item.yaw_rad * 180) / Math.PI;
               const isSelected = selectedEntity === item.mesh_node_name;
-              const fontSize = Math.min(0.15, Math.max(0.085, Math.min(wx, wz) * 0.22));
-              const maxChars = Math.max(3, Math.floor((wx * 0.86) / (fontSize * 0.62)));
+              const showLabel = shouldShowFloorplanLabel(wx, wz, pxPerMeter, 42, 18);
               const rawText = item.category || item.label;
-              const fittedText =
-                rawText.length > maxChars
-                  ? `${rawText.slice(0, Math.max(2, maxChars - 1))}.`
-                  : rawText;
+              const maxFontForWidth = (wx * 0.88) / Math.max(1, rawText.length * 0.6);
+              const baseFont = Math.min(0.15, Math.max(0.085, Math.min(wx, wz) * 0.22));
+              const fontSize = Math.min(baseFont, maxFontForWidth);
+              const fitsCleanly =
+                showLabel && fontSize >= 0.08 && rawText.length * fontSize * 0.58 <= wx * 0.92;
               return (
                 <g
                   key={item.object_id}
@@ -190,6 +209,7 @@ export function FloorplanPanel({
                   }}
                   style={{ cursor: 'pointer' }}
                 >
+                  <title>{item.label}</title>
                   <rect
                     x={-wx * 0.5}
                     y={-wz * 0.5}
@@ -200,16 +220,18 @@ export function FloorplanPanel({
                     stroke={isSelected ? '#1c1b19' : '#c9c3b8'}
                     strokeWidth={0.035}
                   />
-                  <text
-                    x={0}
-                    y={fontSize * 0.34}
-                    textAnchor="middle"
-                    fill="#6e6a63"
-                    fontSize={fontSize}
-                    fontFamily="ui-monospace, SFMono-Regular, monospace"
-                  >
-                    {fittedText}
-                  </text>
+                  {fitsCleanly ? (
+                    <text
+                      x={0}
+                      y={fontSize * 0.34}
+                      textAnchor="middle"
+                      fill="#6e6a63"
+                      fontSize={fontSize}
+                      fontFamily="ui-monospace, SFMono-Regular, monospace"
+                    >
+                      {rawText}
+                    </text>
+                  ) : null}
                 </g>
               );
             })}

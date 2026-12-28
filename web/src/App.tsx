@@ -12,7 +12,7 @@ import { CloseIcon, SplitGripIcon } from './components/Icons';
 import { LeftCaptureDrawer } from './components/LeftCaptureDrawer';
 import { MobileSummaryCard } from './components/MobileSummaryCard';
 import { OnboardingScreen } from './components/OnboardingScreen';
-import { PhotoOverlayBar } from './components/PhotoOverlayBar';
+import { PhotoOverlayBar, type PhotoFitMode } from './components/PhotoOverlayBar';
 import { RightInspectorDrawer } from './components/RightInspectorDrawer';
 import { ScaleCalibrationDialog } from './components/ScaleCalibrationDialog';
 import { TopStudioBar } from './components/TopStudioBar';
@@ -36,16 +36,17 @@ import type {
 } from './types/contracts';
 import {
   computeLocalMeasurement,
+  computeNearestClearance,
   extractSnapCandidates,
   polygonBoundsXZ,
 } from './utils/geometry';
 import { formatLength, formatStageLabel } from './utils/units';
 import { RoomSceneManager } from './viewer/RoomSceneManager';
 
-const QUICK_RENDER_MODES: Array<{ id: RenderMode; label: string }> = [
-  { id: 'pbr', label: 'PBR' },
-  { id: 'pointcloud', label: 'Point Cloud' },
-  { id: 'clay', label: 'Clay' },
+const QUICK_RENDER_MODES: Array<{ id: RenderMode; label: string; shortLabel: string }> = [
+  { id: 'pbr', label: 'PBR', shortLabel: 'PBR' },
+  { id: 'pointcloud', label: 'Point Cloud', shortLabel: 'Cloud' },
+  { id: 'clay', label: 'Clay', shortLabel: 'Clay' },
 ];
 
 export function App() {
@@ -87,6 +88,7 @@ export function App() {
 
   const [activePhotoFrameId, setActivePhotoFrameId] = useState<string | null>(null);
   const [photoOverlayStyle, setPhotoOverlayStyle] = useState<PhotoOverlayStyle>('crossfade');
+  const [photoFitMode, setPhotoFitMode] = useState<PhotoFitMode>('cover');
   const [photoOpacity, setPhotoOpacity] = useState(0.45);
   const [photoWipePct, setPhotoWipePct] = useState(50);
   const [draggingWipe, setDraggingWipe] = useState(false);
@@ -121,6 +123,11 @@ export function App() {
   const selectedFurniture = useMemo(
     () => measurements?.furniture.find((item) => item.mesh_node_name === selectedEntity) ?? null,
     [measurements, selectedEntity],
+  );
+
+  const nearestClearance = useMemo(
+    () => (selectedFurniture && measurements ? computeNearestClearance(selectedFurniture, measurements) : null),
+    [selectedFurniture, measurements],
   );
 
   const stopSubscription = useCallback(() => {
@@ -294,6 +301,10 @@ export function App() {
   useEffect(() => {
     viewerRef.current?.setSnapToCorners(snapToCorners);
   }, [snapToCorners]);
+
+  useEffect(() => {
+    viewerRef.current?.setPhotoFitMode?.(photoFitMode);
+  }, [photoFitMode]);
 
   const applyCompletedSession = useCallback((result: ReconstructionResult) => {
     setActiveSession(result);
@@ -540,10 +551,35 @@ export function App() {
     });
   }, []);
 
+  const handleUndoAnnotation = useCallback(() => {
+    setAnnotations((prev) => {
+      if (prev.length === 0) return prev;
+      const next = prev.slice(0, -1);
+      viewerRef.current?.setAnnotations(next);
+      return next;
+    });
+  }, []);
+
   const handleClearAnnotations = useCallback(() => {
     setAnnotations([]);
     viewerRef.current?.setAnnotations([]);
   }, []);
+
+  const handleCycleRenderMode = useCallback(() => {
+    setRenderMode((prev) => {
+      const idx = QUICK_RENDER_MODES.findIndex((m) => m.id === prev);
+      const nextIdx = idx >= 0 ? (idx + 1) % QUICK_RENDER_MODES.length : 0;
+      return QUICK_RENDER_MODES[nextIdx].id;
+    });
+  }, []);
+
+  const currentQuickRender =
+    QUICK_RENDER_MODES.find((m) => m.id === renderMode) ?? QUICK_RENDER_MODES[0];
+  const nextQuickRender =
+    QUICK_RENDER_MODES[
+      (QUICK_RENDER_MODES.findIndex((m) => m.id === currentQuickRender.id) + 1) %
+        QUICK_RENDER_MODES.length
+    ];
 
   const activeMeasurementsWithLocal = useMemo(() => {
     if (!measurements) return null;
@@ -657,7 +693,7 @@ export function App() {
                   <img
                     src={resolveApiUrl(activePhotoFrame.image_url)}
                     alt={`Captured frame ${activePhotoFrame.frame_id}`}
-                    className="photo-comparison-img"
+                    className={`photo-comparison-img ${photoFitMode === 'contain' ? 'is-fit' : 'is-fill'}`}
                   />
                 </div>
               ) : null}
@@ -686,8 +722,14 @@ export function App() {
                     }
                   }}
                 >
+                  <span className="photo-wipe-tag photo-wipe-tag-left" aria-hidden="true">
+                    Photo
+                  </span>
                   <span className="photo-wipe-handle" aria-hidden="true">
                     <SplitGripIcon width={14} height={14} />
+                  </span>
+                  <span className="photo-wipe-tag photo-wipe-tag-right" aria-hidden="true">
+                    3D Twin
                   </span>
                 </div>
               ) : null}
@@ -760,7 +802,7 @@ export function App() {
                 </div>
               ) : null}
 
-              {selectedFurniture && cameraMode !== 'photo' ? (
+              {selectedFurniture && !measureActive && cameraMode !== 'photo' ? (
                 <div
                   className="furniture-inspect-card"
                   role="region"
@@ -776,6 +818,12 @@ export function App() {
                       {formatLength(selectedFurniture.dimensions_xyz[2], unitSystem)} x{' '}
                       {formatLength(selectedFurniture.dimensions_xyz[1], unitSystem)}
                     </span>
+                    {nearestClearance ? (
+                      <span className="furniture-inspect-clearance">
+                        {formatLength(nearestClearance.distanceM, unitSystem)} clearance to{' '}
+                        {nearestClearance.targetLabel}
+                      </span>
+                    ) : null}
                   </div>
                   <button
                     type="button"
@@ -788,6 +836,44 @@ export function App() {
                   >
                     <CloseIcon width={13} height={13} />
                   </button>
+                </div>
+              ) : null}
+
+              {measureActive && cameraMode !== 'topdown' && cameraMode !== 'photo' ? (
+                <div className="measure-status-chip" role="status" aria-live="polite">
+                  <span className="measure-status-text">
+                    {pendingPointA ? 'Pick Point B' : 'Pick Point A'}
+                  </span>
+                  {pendingPointA ? (
+                    <button
+                      type="button"
+                      className="measure-chip-action"
+                      onClick={() => viewerRef.current?.cancelPendingMeasurement()}
+                    >
+                      Cancel
+                    </button>
+                  ) : null}
+                  {annotations.length > 0 ? (
+                    <button
+                      type="button"
+                      className="measure-chip-action"
+                      onClick={handleUndoAnnotation}
+                    >
+                      Undo
+                    </button>
+                  ) : null}
+                  {measurements?.scale_calibrated === false ? (
+                    <button
+                      type="button"
+                      className="measure-chip-action is-accent"
+                      onClick={() => {
+                        setCalibrateError(null);
+                        setCalibrateOpen(true);
+                      }}
+                    >
+                      Calibrate
+                    </button>
+                  ) : null}
                 </div>
               ) : null}
 
@@ -806,8 +892,8 @@ export function App() {
                   onOverlayStyleChange={setPhotoOverlayStyle}
                   opacity={photoOpacity}
                   onOpacityChange={setPhotoOpacity}
-                  wipePct={photoWipePct}
-                  onWipePctChange={setPhotoWipePct}
+                  fitMode={photoFitMode}
+                  onFitModeChange={setPhotoFitMode}
                 />
               ) : null}
 
@@ -830,15 +916,24 @@ export function App() {
                   >
                     <button
                       type="button"
-                      className={`viewport-quick-pill ${tourActive ? 'is-active' : ''}`}
+                      className={`viewport-quick-pill desktop-inline-chrome ${tourActive ? 'is-active' : ''}`}
                       aria-pressed={tourActive}
                       onClick={handleToggleTour}
                     >
                       {tourActive ? 'Stop Tour' : 'Play Tour'}
                     </button>
 
+                    <button
+                      type="button"
+                      className={`viewport-quick-pill mobile-inline-chrome ${tourActive ? 'is-active' : ''}`}
+                      aria-pressed={tourActive}
+                      onClick={handleToggleTour}
+                    >
+                      {tourActive ? 'Stop' : 'Tour'}
+                    </button>
+
                     <div
-                      className="viewport-render-pill-group"
+                      className="viewport-render-pill-group desktop-inline-chrome"
                       role="group"
                       aria-label="Quick render mode"
                     >
@@ -854,6 +949,15 @@ export function App() {
                         </button>
                       ))}
                     </div>
+
+                    <button
+                      type="button"
+                      className="viewport-quick-pill mobile-inline-chrome"
+                      onClick={handleCycleRenderMode}
+                      aria-label={`Render mode: ${currentQuickRender.shortLabel}. Tap to switch to ${nextQuickRender.shortLabel}`}
+                    >
+                      {currentQuickRender.shortLabel}
+                    </button>
                   </div>
                 </>
               ) : null}

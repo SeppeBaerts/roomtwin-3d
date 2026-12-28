@@ -1,4 +1,6 @@
 import { describe, expect, it } from 'vitest';
+import type { RoomMeasurements } from '../types/contracts';
+import { buildSpecSheetHtml } from '../utils/specSheet';
 import {
   formatArea,
   formatDelta,
@@ -9,6 +11,7 @@ import {
   formatStageLabel,
   formatUncertainty,
   formatVolume,
+  formatWallDisplayName,
   parseDistanceInputToMeters,
 } from '../utils/units';
 
@@ -63,5 +66,86 @@ describe('unit formatting utilities', () => {
     expect(formatSensorMode('arcore_depth')).toBe('ARCore Depth');
     expect(formatSensorMode('rgb_only')).toBe('RGB Photogrammetry');
     expect(formatStageLabel('synthesizing_pbr')).toBe('Synthesizing PBR');
+  });
+
+  it('strips redundant trailing numeric suffixes from wall labels', () => {
+    expect(formatWallDisplayName('North Wall 0', 'wall_0')).toBe('North Wall');
+    expect(formatWallDisplayName('South Wall 2', 'wall_2')).toBe('South Wall');
+    expect(formatWallDisplayName('East Wall', 'wall_1')).toBe('East Wall');
+    expect(formatWallDisplayName(undefined, 'wall_3')).toBe('Wall 4');
+  });
+
+  it('builds an escaped HTML architectural spec sheet report', () => {
+    const sample: RoomMeasurements = {
+      schema_version: '1.0.0',
+      room_id: 'modern_living_room',
+      units: 'meters',
+      coordinate_system: 'right_handed_y_up_meters',
+      scale_calibrated: true,
+      accuracy_estimate: {
+        mode: 'lidar_rgbd',
+        wall_error_bound_cm: 1.5,
+        area_error_bound_pct: 0.8,
+        confidence_level: 'high',
+      },
+      summary: {
+        floor_area_m2: 22.68,
+        wall_area_m2: 53.76,
+        net_wall_area_m2: 49.0,
+        volume_m3: 63.5,
+        perimeter_m: 19.2,
+        ceiling_height_m: 2.8,
+        wall_count: 1,
+        opening_count: 0,
+        furniture_count: 1,
+        bounding_box_m: {
+          min_xyz: [-2.7, 0, -2.1],
+          max_xyz: [2.7, 2.8, 2.1],
+          width_x: 5.4,
+          height_y: 2.8,
+          depth_z: 4.2,
+        },
+      },
+      floor_polygon_xz: [[-2.7, -2.1], [2.7, -2.1], [2.7, 2.1], [-2.7, 2.1]],
+      walls: [
+        {
+          wall_id: 'wall_0',
+          mesh_node_name: 'wall_0',
+          label: 'North Wall 0',
+          start_xz: [-2.7, -2.1],
+          end_xz: [2.7, -2.1],
+          length_m: 5.4,
+          height_m: 2.8,
+          area_m2: 15.12,
+          inward_normal: [0, 0, 1],
+        },
+      ],
+      openings: [],
+      furniture: [
+        {
+          object_id: 'sofa_0',
+          label: 'Sofa <script>',
+          category: 'seating',
+          mesh_node_name: 'furniture_sofa_0',
+          center_xyz: [0, 0.42, 0.5],
+          dimensions_xyz: [2.4, 0.84, 0.95],
+          yaw_rad: 0,
+          confidence: 0.94,
+        },
+      ],
+      annotations: [],
+    };
+    const html = buildSpecSheetHtml({
+      title: 'Modern Living Room',
+      measurements: sample,
+      unitSystem: 'metric',
+      generatedAtIso: '2026-12-28T02:00:00Z',
+    });
+    expect(html).toContain('Modern Living Room');
+    expect(html).toContain('22.68 m');
+    expect(html).toContain('North Wall');
+    expect(html).not.toContain('North Wall 0');
+    expect(html).toContain('Sofa &lt;script&gt;');
+    expect(html).not.toContain('<script>');
   });
 });
