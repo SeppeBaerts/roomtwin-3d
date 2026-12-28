@@ -28,9 +28,15 @@ from PIL import Image
 from app.pipeline.types import FusedPointCloud, FurnitureGeometry, OpeningGeometry, PBRMaterialMaps, RoomScene, WallGeometry
 
 
-def _png_bytes(arr_rgb: np.ndarray) -> bytes:
+def _png_bytes(arr_rgb: np.ndarray, compress_level: int = 6) -> bytes:
     buf = io.BytesIO()
-    Image.fromarray(arr_rgb.astype(np.uint8)).save(buf, format="PNG", compress_level=1)
+    Image.fromarray(arr_rgb.astype(np.uint8)).save(buf, format="PNG", compress_level=compress_level)
+    return buf.getvalue()
+
+
+def _jpeg_bytes(arr_rgb: np.ndarray, quality: int = 88) -> bytes:
+    buf = io.BytesIO()
+    Image.fromarray(arr_rgb.astype(np.uint8)).save(buf, format="JPEG", quality=quality, optimize=True)
     return buf.getvalue()
 
 
@@ -108,23 +114,34 @@ def _check_finite_mesh(positions: np.ndarray, normals: np.ndarray, uvs: np.ndarr
 def _make_box_geometry(
     center: tuple[float, float, float],
     size: tuple[float, float, float],
+    uv_scale_m: float | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Return outward-facing (positions, normals, uvs, indices) for an axis-aligned box."""
     cx, cy, cz = center
-    hx, hy, hz = size[0] * 0.5, size[1] * 0.5, size[2] * 0.5
+    sx, sy, sz = float(size[0]), float(size[1]), float(size[2])
+    hx, hy, hz = sx * 0.5, sy * 0.5, sz * 0.5
+    if uv_scale_m is not None and uv_scale_m > 1e-4:
+        inv_s = 1.0 / float(uv_scale_m)
+        uv_z = [(0.0, sy * inv_s), (sx * inv_s, sy * inv_s), (sx * inv_s, 0.0), (0.0, 0.0)]
+        uv_x = [(0.0, sy * inv_s), (sz * inv_s, sy * inv_s), (sz * inv_s, 0.0), (0.0, 0.0)]
+        uv_y = [(0.0, sz * inv_s), (sx * inv_s, sz * inv_s), (sx * inv_s, 0.0), (0.0, 0.0)]
+    else:
+        uv_unit = [(0.0, 1.0), (1.0, 1.0), (1.0, 0.0), (0.0, 0.0)]
+        uv_z = uv_x = uv_y = uv_unit
+
     faces = [
-        # (4 corners CCW looking from outside, outward normal)
-        ([(-hx, -hy, hz), (hx, -hy, hz), (hx, hy, hz), (-hx, hy, hz)], (0.0, 0.0, 1.0)),
-        ([(hx, -hy, -hz), (-hx, -hy, -hz), (-hx, hy, -hz), (hx, hy, -hz)], (0.0, 0.0, -1.0)),
-        ([(hx, -hy, hz), (hx, -hy, -hz), (hx, hy, -hz), (hx, hy, hz)], (1.0, 0.0, 0.0)),
-        ([(-hx, -hy, -hz), (-hx, -hy, hz), (-hx, hy, hz), (-hx, hy, -hz)], (-1.0, 0.0, 0.0)),
-        ([(-hx, hy, hz), (hx, hy, hz), (hx, hy, -hz), (-hx, hy, -hz)], (0.0, 1.0, 0.0)),
-        ([(-hx, -hy, -hz), (hx, -hy, -hz), (hx, -hy, hz), (-hx, -hy, hz)], (0.0, -1.0, 0.0)),
+        # (4 corners CCW looking from outside, outward normal, face_uvs)
+        ([(-hx, -hy, hz), (hx, -hy, hz), (hx, hy, hz), (-hx, hy, hz)], (0.0, 0.0, 1.0), uv_z),
+        ([(hx, -hy, -hz), (-hx, -hy, -hz), (-hx, hy, -hz), (hx, hy, -hz)], (0.0, 0.0, -1.0), uv_z),
+        ([(hx, -hy, hz), (hx, -hy, -hz), (hx, hy, -hz), (hx, hy, hz)], (1.0, 0.0, 0.0), uv_x),
+        ([(-hx, -hy, -hz), (-hx, -hy, hz), (-hx, hy, hz), (-hx, hy, -hz)], (-1.0, 0.0, 0.0), uv_x),
+        ([(-hx, hy, hz), (hx, hy, hz), (hx, hy, -hz), (-hx, hy, -hz)], (0.0, 1.0, 0.0), uv_y),
+        ([(-hx, -hy, -hz), (hx, -hy, -hz), (hx, -hy, hz), (-hx, -hy, hz)], (0.0, -1.0, 0.0), uv_y),
     ]
     pos, nrm, uvs, idxs = [], [], [], []
     base = 0
-    for corners, norm in faces:
-        for (x, y, z), (u, v) in zip(corners, [(0.0, 1.0), (1.0, 1.0), (1.0, 0.0), (0.0, 0.0)]):
+    for corners, norm, f_uvs in faces:
+        for (x, y, z), (u, v) in zip(corners, f_uvs):
             pos.append([cx + x, cy + y, cz + z])
             nrm.append(list(norm))
             uvs.append([u, v])
@@ -138,11 +155,144 @@ def _make_box_geometry(
     )
 
 
+def _make_beveled_box_geometry(
+    center: tuple[float, float, float],
+    size: tuple[float, float, float],
+    bevel_frac: float = 0.20,
+    pillow_bulge: float = 0.0,
+    uv_scale_m: float = 0.85,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Return outward-facing chamfered/pillowed box geometry (~108 tris) for soft cushions and tabletops."""
+    cx, cy, cz = center
+    sx, sy, sz = max(float(size[0]), 0.01), max(float(size[1]), 0.01), max(float(size[2]), 0.01)
+    hx, hy, hz = sx * 0.5, sy * 0.5, sz * 0.5
+    min_h = min(hx, hy, hz)
+    radius = float(np.clip(min_h * bevel_frac, 0.004, min_h * 0.44))
+    core_x = max(hx - radius, 0.0)
+    core_y = max(hy - radius, 0.0)
+    core_z = max(hz - radius, 0.0)
+    inv_s = 1.0 / max(float(uv_scale_m), 0.10)
+
+    def _round_point_and_normal(px: float, py: float, pz: float, face_n: tuple[float, float, float]) -> tuple[np.ndarray, np.ndarray]:
+        qx = float(np.clip(px, -core_x, core_x))
+        qy = float(np.clip(py, -core_y, core_y))
+        qz = float(np.clip(pz, -core_z, core_z))
+        dx, dy, dz = px - qx, py - qy, pz - qz
+        dlen = math.sqrt(dx * dx + dy * dy + dz * dz)
+        if dlen > 1e-6:
+            nx, ny, nz = dx / dlen, dy / dlen, dz / dlen
+            rx, ry, rz = qx + nx * radius, qy + ny * radius, qz + nz * radius
+        else:
+            nx, ny, nz = face_n
+            rx, ry, rz = px, py, pz
+        return np.array([rx, ry, rz], dtype=np.float32), np.array([nx, ny, nz], dtype=np.float32)
+
+    def _axis_samples(h: float, c: float) -> list[float]:
+        # 4 samples per axis -> 3x3 quads (18 tris) per face = 108 tris total
+        if c <= 1e-4:
+            return [-h, -h * 0.35, h * 0.35, h]
+        return [-h, -c, c, h]
+
+    xs = _axis_samples(hx, core_x)
+    ys = _axis_samples(hy, core_y)
+    zs = _axis_samples(hz, core_z)
+
+    # Each face defined by (fixed_axis, sign, u_samples, v_samples, u_len, v_len)
+    face_specs = [
+        (2, 1.0, xs, ys, sx, sy),    # +Z
+        (2, -1.0, xs[::-1], ys, sx, sy),  # -Z
+        (0, 1.0, zs[::-1], ys, sz, sy),   # +X
+        (0, -1.0, zs, ys, sz, sy),        # -X
+        (1, 1.0, xs, zs[::-1], sx, sz),   # +Y
+        (1, -1.0, xs, zs, sx, sz),        # -Y
+    ]
+
+    pos_list: list[list[float]] = []
+    nrm_list: list[list[float]] = []
+    uv_list: list[list[float]] = []
+    idx_list: list[int] = []
+    base = 0
+    bulge_amp = float(pillow_bulge) * min_h if pillow_bulge > 0.0 else 0.0
+
+    for fixed_axis, sgn, u_vals, v_vals, u_len, v_len in face_specs:
+        face_n_arr = [0.0, 0.0, 0.0]
+        face_n_arr[fixed_axis] = sgn
+        face_n = (face_n_arr[0], face_n_arr[1], face_n_arr[2])
+        half_fixed = [hx, hy, hz][fixed_axis]
+        half_u = max(u_len * 0.5, 1e-5)
+        half_v = max(v_len * 0.5, 1e-5)
+
+        grid_pts: list[np.ndarray] = []
+        grid_nrm: list[np.ndarray] = []
+        for iv, vv in enumerate(v_vals):
+            for iu, uu in enumerate(u_vals):
+                if fixed_axis == 2:
+                    px, py, pz = uu, vv, sgn * half_fixed
+                elif fixed_axis == 0:
+                    px, py, pz = sgn * half_fixed, vv, uu
+                else:
+                    px, py, pz = uu, sgn * half_fixed, vv
+
+                rp, rn = _round_point_and_normal(px, py, pz, face_n)
+                # Subtle organic crown bulge on cushion/pillow interior vertices
+                if bulge_amp > 0.0 and 0 < iu < 3 and 0 < iv < 3:
+                    fu = math.cos((uu / half_u) * math.pi * 0.45)
+                    fv = math.cos((vv / half_v) * math.pi * 0.45)
+                    rp[fixed_axis] += sgn * bulge_amp * max(fu * fv, 0.0)
+                    # Gently tilt normal outward toward pillow crown slope
+                    du_slope = (uu / half_u) * (bulge_amp / half_u) * 0.65
+                    dv_slope = (vv / half_v) * (bulge_amp / half_v) * 0.65
+                    if fixed_axis == 2:
+                        rn = rn + np.array([du_slope, dv_slope, 0.0], dtype=np.float32)
+                    elif fixed_axis == 0:
+                        rn = rn + np.array([0.0, dv_slope, du_slope], dtype=np.float32)
+                    else:
+                        rn = rn + np.array([du_slope, 0.0, dv_slope], dtype=np.float32)
+                    rn_len = float(np.linalg.norm(rn))
+                    if rn_len > 1e-6:
+                        rn = rn / rn_len
+
+                grid_pts.append(rp)
+                grid_nrm.append(rn)
+                u_coord = (uu + half_u) * inv_s
+                v_coord = (vv + half_v) * inv_s
+                pos_list.append([cx + float(rp[0]), cy + float(rp[1]), cz + float(rp[2])])
+                nrm_list.append([float(rn[0]), float(rn[1]), float(rn[2])])
+                uv_list.append([u_coord, v_coord])
+
+        # Build 3x3 quads and guarantee outward CCW winding against vertex normals
+        for iv in range(3):
+            for iu in range(3):
+                a = base + iv * 4 + iu
+                b = a + 1
+                c = a + 5
+                d = a + 4
+                for i0, i1, i2 in ((a, b, c), (a, c, d)):
+                    p0 = grid_pts[i0 - base]
+                    p1 = grid_pts[i1 - base]
+                    p2 = grid_pts[i2 - base]
+                    avg_n = grid_nrm[i0 - base] + grid_nrm[i1 - base] + grid_nrm[i2 - base]
+                    tri_n = np.cross(p1 - p0, p2 - p0)
+                    if float(np.dot(tri_n, avg_n)) >= 0.0:
+                        idx_list.extend([i0, i1, i2])
+                    else:
+                        idx_list.extend([i0, i2, i1])
+        base += 16
+
+    return (
+        np.asarray(pos_list, dtype=np.float32),
+        np.asarray(nrm_list, dtype=np.float32),
+        np.asarray(uv_list, dtype=np.float32),
+        np.asarray(idx_list, dtype=np.uint32),
+    )
+
+
 def _make_oriented_box_geometry(
     center: tuple[float, float, float],
     tangent: tuple[float, float, float],
     inward_normal: tuple[float, float, float],
     size_tny: tuple[float, float, float],
+    uv_scale_m: float | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Return outward-facing (positions, normals, uvs, indices) for a 3D box aligned with (tangent, +Y, normal).
 
@@ -159,12 +309,74 @@ def _make_oriented_box_geometry(
         t_vec = -t_vec
 
     ht, hy, hn = size_tny[0] * 0.5, size_tny[1] * 0.5, size_tny[2] * 0.5
-    local_pos, local_nrm, uvs, idxs = _make_box_geometry((0.0, 0.0, 0.0), (ht * 2.0, hy * 2.0, hn * 2.0))
+    local_pos, local_nrm, uvs, idxs = _make_box_geometry(
+        (0.0, 0.0, 0.0), (ht * 2.0, hy * 2.0, hn * 2.0), uv_scale_m=uv_scale_m
+    )
     # Map local (x, y, z) -> (t_vec, y_vec, n_vec)
     basis = np.stack([t_vec, y_vec, n_vec], axis=1)  # 3x3
     world_pos = local_pos @ basis.T + np.array([cx, cy, cz], dtype=np.float32)
     world_nrm = local_nrm @ basis.T
     return world_pos.astype(np.float32), world_nrm.astype(np.float32), uvs, idxs
+
+
+def _tileable_value_noise(size: int, grid_u: int, grid_v: int, seed: int) -> np.ndarray:
+    """Generate smooth periodic tileable 2D value noise in [0, 1] using quintic smoothstep."""
+    rng = np.random.default_rng(seed)
+    gu = max(2, int(grid_u))
+    gv = max(2, int(grid_v))
+    lat = rng.random((gv, gu), dtype=np.float32)
+
+    us = np.linspace(0.0, float(gu), size, endpoint=False, dtype=np.float32)
+    vs = np.linspace(0.0, float(gv), size, endpoint=False, dtype=np.float32)
+    u0 = np.floor(us).astype(np.int32) % gu
+    v0 = np.floor(vs).astype(np.int32) % gv
+    u1 = (u0 + 1) % gu
+    v1 = (v0 + 1) % gv
+    fu = us - np.floor(us)
+    fv = vs - np.floor(vs)
+    # Smoothstep curve for seamless derivative-free organic interpolation
+    su = fu * fu * (3.0 - 2.0 * fu)
+    sv = fv * fv * (3.0 - 2.0 * fv)
+
+    c00 = lat[v0[:, None], u0[None, :]]
+    c10 = lat[v0[:, None], u1[None, :]]
+    c01 = lat[v1[:, None], u0[None, :]]
+    c11 = lat[v1[:, None], u1[None, :]]
+    top = c00 + (c10 - c00) * su[None, :]
+    bot = c01 + (c11 - c01) * su[None, :]
+    return (top + (bot - top) * sv[:, None]).astype(np.float32)
+
+
+def _tileable_fbm(
+    size: int,
+    octaves: Sequence[tuple[int, int, float]],
+    seed: int,
+) -> np.ndarray:
+    """Combine multiple periodic value-noise octaves `(grid_u, grid_v, weight)` normalized to [0, 1]."""
+    acc = np.zeros((size, size), dtype=np.float32)
+    w_sum = 0.0
+    for oi, (gu, gv, weight) in enumerate(octaves):
+        acc += _tileable_value_noise(size, gu, gv, seed + oi * 101) * float(weight)
+        w_sum += float(weight)
+    if w_sum > 1e-6:
+        acc /= w_sum
+    lo = float(acc.min())
+    hi = float(acc.max())
+    if hi - lo > 1e-5:
+        acc = (acc - lo) / (hi - lo)
+    else:
+        acc.fill(0.5)
+    return acc
+
+
+def _canonical_proc_kind(kind: str) -> str:
+    if kind in ("cabinet", "matte", "lacquer"):
+        return "lacquer"
+    if kind in ("marble", "stone"):
+        return "marble"
+    if kind in ("fabric", "wood", "metal", "sky_daylight"):
+        return kind
+    return "lacquer"
 
 
 def _synthesize_procedural_pbr_maps(
@@ -174,80 +386,97 @@ def _synthesize_procedural_pbr_maps(
     metallic: float,
     size: int = 128,
 ) -> PBRMaterialMaps:
-    """Generate compact tileable procedural PBR maps (baseColor, normal, metallicRoughness, occlusion)."""
-    u = np.linspace(0.0, 1.0, size, dtype=np.float32)[None, :]
+    """Generate compact tileable organic matte PBR maps using multi-octave value noise/fBM (zero sine stripes)."""
+    canon = _canonical_proc_kind(kind)
     v = np.linspace(0.0, 1.0, size, dtype=np.float32)[:, None]
     base_col = np.array(color_rgb, dtype=np.float32)
+    seed_base = (color_rgb[0] * 73 + color_rgb[1] * 151 + color_rgb[2] * 283) % 10000
 
-    if kind == "sky_daylight":
+    if canon == "sky_daylight":
         # Luminous sunlit sky gradient: warm horizon at bottom (v=1) to crisp daylight blue at top (v=0)
-        sky_top = np.array([154.0, 206.0, 246.0], dtype=np.float32)
-        sky_mid = np.array([210.0, 234.0, 250.0], dtype=np.float32)
-        sky_bot = np.array([248.0, 244.0, 232.0], dtype=np.float32)
+        sky_top = np.array([150.0, 204.0, 246.0], dtype=np.float32)
+        sky_mid = np.array([208.0, 232.0, 250.0], dtype=np.float32)
+        sky_bot = np.array([248.0, 243.0, 230.0], dtype=np.float32)
         t_top = np.clip(v / 0.55, 0.0, 1.0)[..., None]
         t_bot = np.clip((v - 0.55) / 0.45, 0.0, 1.0)[..., None]
-        grad = np.where(v[..., None] < 0.55, sky_top * (1.0 - t_top) + sky_mid * t_top, sky_mid * (1.0 - t_bot) + sky_bot * t_bot)
-        # Soft high-altitude cloud wisps
-        wisp = 0.5 + 0.5 * np.sin(u * 2.0 * math.pi * 2.0 + np.sin(v * 2.0 * math.pi * 1.5)) * np.cos(v * 2.0 * math.pi * 2.0)
-        grad = np.clip(grad + (wisp[..., None] - 0.5) * 14.0, 0, 255).astype(np.uint8)
+        grad = np.where(
+            v[..., None] < 0.55,
+            sky_top * (1.0 - t_top) + sky_mid * t_top,
+            sky_mid * (1.0 - t_bot) + sky_bot * t_bot,
+        )
+        # Soft organic high-altitude cloud wisps via low-frequency fBM
+        cloud = _tileable_fbm(size, [(3, 2, 0.55), (6, 4, 0.30), (12, 8, 0.15)], seed=42)
+        grad = np.clip(grad + (cloud[..., None] - 0.5) * 16.0, 0, 255).astype(np.uint8)
         nrm = np.full((size, size, 3), [128, 128, 255], dtype=np.uint8)
-        mr = np.full((size, size, 3), [255, 220, 0], dtype=np.uint8)
+        mr = np.full((size, size, 3), [255, 230, 0], dtype=np.uint8)
         ao = np.full((size, size, 3), 255, dtype=np.uint8)
-        return PBRMaterialMaps(f"proc_{kind}", grad, nrm, mr, ao)
+        return PBRMaterialMaps("window_sky_daylight", grad, nrm, mr, ao)
 
-    if kind == "fabric":
-        # Woven linen crosshatch warp/weft pattern
-        warp = np.sin(u * 2.0 * math.pi * 28.0) * 0.5 + 0.5
-        weft = np.sin(v * 2.0 * math.pi * 28.0) * 0.5 + 0.5
-        weave = 0.55 * warp + 0.45 * weft
-        slub = 0.5 + 0.5 * np.sin((u * 7.0 + v * 3.0) * 2.0 * math.pi)
-        h_field = 0.70 * weave + 0.30 * slub
-        shade = 0.90 + 0.18 * (h_field - 0.5)
+    if canon == "fabric":
+        # Soft matte woven boucle/linen: fine organic diffuse speckle, low normal relief, zero stripes/plaid
+        coarse = _tileable_fbm(size, [(6, 6, 0.45), (14, 14, 0.35), (28, 28, 0.20)], seed=seed_base + 11)
+        speckle = _tileable_value_noise(size, 52, 52, seed=seed_base + 37)
+        h_field = 0.65 * coarse + 0.35 * speckle
+        shade = 0.980 + 0.040 * (h_field - 0.5)  # ~4% subtle organic variation
         albedo = np.clip(base_col[None, None, :] * shade[..., None], 16, 248).astype(np.uint8)
-        n_strength = 2.4
-        r_var = 0.06
-    elif kind == "wood":
-        # Warm oak/walnut longitudinal grain fibers + subtle cathedral rings
-        ring_arg = u * 2.0 * math.pi * 9.0 + 0.65 * np.sin(v * 2.0 * math.pi * 2.0 + u * 4.0)
-        grain = 0.5 + 0.5 * np.sin(ring_arg)
-        fine = 0.5 + 0.5 * np.sin(u * 2.0 * math.pi * 34.0 + v * 2.0)
-        h_field = 0.68 * grain + 0.32 * fine
-        shade = 0.86 + 0.24 * (h_field - 0.5)
+        n_strength = 0.30
+        r_var = 0.04
+        r_target = float(np.clip(roughness, 0.85, 0.92))
+        m_target = float(np.clip(metallic, 0.0, 0.04))
+    elif canon == "wood":
+        # Natural warm oak/walnut grain: gentle elongated organic fBM along primary axis, zero corrugated lines
+        warp = _tileable_fbm(size, [(3, 3, 0.60), (6, 6, 0.40)], seed=seed_base + 23)
+        grain_a = _tileable_fbm(size, [(4, 24, 0.55), (8, 42, 0.30), (16, 64, 0.15)], seed=seed_base + 53)
+        grain_b = _tileable_fbm(size, [(3, 14, 0.70), (6, 28, 0.30)], seed=seed_base + 89)
+        # Softly blend grain layers modulated by low-frequency organic warp (no periodic sine waves)
+        h_field = np.clip(0.55 * grain_a + 0.30 * grain_b + 0.15 * warp, 0.0, 1.0)
+        shade = 0.975 + 0.050 * (h_field - 0.5)  # ~5% subtle warm grain variation
         albedo = np.clip(base_col[None, None, :] * shade[..., None], 14, 248).astype(np.uint8)
-        n_strength = 1.9
-        r_var = 0.09
-    elif kind == "marble":
-        # Veined Carrara marble with diagonal organic grey veining
-        turb = 0.45 * np.sin((u * 3.0 + v * 2.0) * 2.0 * math.pi) + 0.25 * np.sin((u * 7.0 - v * 5.0) * 2.0 * math.pi)
-        vein = np.abs(np.sin((u * 2.0 + v * 1.5 + turb * 0.35) * math.pi))
-        vein_dark = np.power(1.0 - vein, 5.0)
-        h_field = 1.0 - 0.35 * vein_dark
-        vein_col = np.array([158.0, 162.0, 168.0], dtype=np.float32)
+        n_strength = 0.32
+        r_var = 0.05
+        r_target = float(np.clip(roughness, 0.42, 0.56))
+        m_target = float(np.clip(metallic, 0.0, 0.08))
+    elif canon == "marble":
+        # Soft organic wispy veins using domain-warped low-frequency periodic fBM
+        wx = _tileable_fbm(size, [(3, 3, 0.55), (6, 6, 0.30), (12, 12, 0.15)], seed=seed_base + 131)
+        wy = _tileable_fbm(size, [(4, 4, 0.55), (8, 8, 0.30), (14, 14, 0.15)], seed=seed_base + 193)
+        base_f = _tileable_fbm(size, [(3, 3, 0.50), (7, 7, 0.35), (15, 15, 0.15)], seed=seed_base + 241)
+        ridge = np.abs((0.55 * wx + 0.45 * wy) - 0.50) * 2.0
+        vein = np.power(np.clip(1.0 - ridge * 2.4, 0.0, 1.0), 2.8)
+        h_field = np.clip(0.75 * base_f + 0.25 * (1.0 - vein), 0.0, 1.0)
+        vein_col = np.array([176.0, 178.0, 182.0], dtype=np.float32)
+        base_mod = base_col[None, None, :] * (0.985 + 0.030 * (base_f[..., None] - 0.5))
         albedo = np.clip(
-            base_col[None, None, :] * (1.0 - 0.42 * vein_dark[..., None]) + vein_col[None, None, :] * (0.42 * vein_dark[..., None]),
-            20,
+            base_mod * (1.0 - 0.24 * vein[..., None]) + vein_col[None, None, :] * (0.24 * vein[..., None]),
+            24,
             252,
         ).astype(np.uint8)
-        n_strength = 0.8
-        r_var = 0.05
-    elif kind == "metal":
-        # Brushed brass / stainless steel horizontal micro-streaks
-        streak = 0.5 + 0.5 * np.sin(v * 2.0 * math.pi * 42.0 + 0.3 * np.sin(u * 2.0 * math.pi * 3.0))
-        h_field = streak
-        shade = 0.93 + 0.14 * (h_field - 0.5)
+        n_strength = 0.22
+        r_var = 0.04
+        r_target = float(np.clip(roughness, 0.22, 0.32))
+        m_target = float(np.clip(metallic, 0.02, 0.08))
+    elif canon == "metal":
+        # Fine subtle brushed steel/brass micro-grain with zero banding
+        brush = _tileable_fbm(size, [(6, 48, 0.50), (12, 64, 0.30), (24, 64, 0.20)], seed=seed_base + 307)
+        h_field = brush
+        shade = 0.986 + 0.028 * (h_field - 0.5)  # ~2.8% micro-grain variation
         albedo = np.clip(base_col[None, None, :] * shade[..., None], 24, 250).astype(np.uint8)
-        n_strength = 1.1
-        r_var = 0.06
+        n_strength = 0.20
+        r_var = 0.04
+        r_target = float(np.clip(roughness, 0.25, 0.36))
+        m_target = float(np.clip(metallic, 0.78, 0.88))
     else:
-        # Satin architectural lacquer with ultra-fine micro-stipple
-        stipple = 0.5 + 0.5 * np.sin(u * 2.0 * math.pi * 16.0) * np.cos(v * 2.0 * math.pi * 16.0)
-        h_field = stipple
-        shade = 0.97 + 0.06 * (h_field - 0.5)
+        # Near-smooth architectural satin lacquer (subtle 1.5% micro-variation)
+        micro = _tileable_fbm(size, [(5, 5, 0.45), (12, 12, 0.35), (28, 28, 0.20)], seed=seed_base + 401)
+        h_field = micro
+        shade = 0.992 + 0.016 * (h_field - 0.5)  # ~1.6% micro-variation
         albedo = np.clip(base_col[None, None, :] * shade[..., None], 18, 250).astype(np.uint8)
-        n_strength = 0.55
-        r_var = 0.03
+        n_strength = 0.20
+        r_var = 0.025
+        r_target = float(np.clip(roughness, 0.55, 0.65))
+        m_target = float(np.clip(metallic, 0.0, 0.06))
 
-    # Synthesize tangent-space normal from procedural height field
+    # Synthesize gentle tangent-space normal from smooth organic height field
     gx = np.roll(h_field, -1, axis=1) - np.roll(h_field, 1, axis=1)
     gy = np.roll(h_field, -1, axis=0) - np.roll(h_field, 1, axis=0)
     nx = -gx * n_strength
@@ -259,15 +488,15 @@ def _synthesize_procedural_pbr_maps(
     nrm[..., 1] = np.clip((ny / ln * 0.5 + 0.5) * 255.0, 0, 255).astype(np.uint8)
     nrm[..., 2] = np.clip((nz / ln * 0.5 + 0.5) * 255.0, 0, 255).astype(np.uint8)
 
-    r_map = np.clip(roughness + r_var * (0.5 - h_field), 0.10, 0.96)
+    r_map = np.clip(r_target + r_var * (0.5 - h_field), 0.14, 0.96)
     mr = np.zeros((size, size, 3), dtype=np.uint8)
     mr[..., 0] = 255
     mr[..., 1] = np.clip(r_map * 255.0, 0, 255).astype(np.uint8)
-    mr[..., 2] = int(np.clip(metallic * 255.0, 0, 245))
+    mr[..., 2] = int(np.clip(m_target * 255.0, 0, 245))
 
-    ao_val = np.clip((0.92 + 0.08 * h_field) * 255.0, 180, 255).astype(np.uint8)
+    ao_val = np.clip((0.95 + 0.05 * h_field) * 255.0, 210, 255).astype(np.uint8)
     ao = np.repeat(ao_val[..., None], 3, axis=-1)
-    return PBRMaterialMaps(f"proc_{kind}", albedo, nrm, mr, ao)
+    return PBRMaterialMaps(f"proc_{canon}", albedo, nrm, mr, ao)
 
 
 def _merge_boxes(
@@ -351,10 +580,19 @@ class _GLBBuilder:
         return idx
 
     def add_png_texture(self, rgb_u8: np.ndarray, sampler: int = 0) -> int:
-        raw = _png_bytes(rgb_u8)
+        raw = _png_bytes(rgb_u8, compress_level=6)
         bv_idx = self._add_buffer_view(raw)
         img_idx = len(self._images)
         self._images.append({"bufferView": bv_idx, "mimeType": "image/png"})
+        tex_idx = len(self._textures)
+        self._textures.append({"sampler": sampler, "source": img_idx})
+        return tex_idx
+
+    def add_jpeg_texture(self, rgb_u8: np.ndarray, sampler: int = 0, quality: int = 88) -> int:
+        raw = _jpeg_bytes(rgb_u8, quality=quality)
+        bv_idx = self._add_buffer_view(raw)
+        img_idx = len(self._images)
+        self._images.append({"bufferView": bv_idx, "mimeType": "image/jpeg"})
         tex_idx = len(self._textures)
         self._textures.append({"sampler": sampler, "source": img_idx})
         return tex_idx
@@ -365,13 +603,30 @@ class _GLBBuilder:
         double_sided: bool = False,
         sampler: int = 0,
         emissive_factor: tuple[float, float, float] | None = None,
+        use_jpeg_base_color: bool = False,
+        material_name: str | None = None,
     ) -> int:
-        base_tex = self.add_png_texture(pbr.base_color, sampler=sampler)
-        norm_tex = self.add_png_texture(pbr.normal_map, sampler=sampler)
-        mr_tex = self.add_png_texture(pbr.metallic_roughness, sampler=sampler)
-        occ_tex = self.add_png_texture(pbr.occlusion, sampler=sampler)
+        def _cap_dim(arr: np.ndarray, max_dim: int) -> np.ndarray:
+            h, w = arr.shape[:2]
+            if max(h, w) <= max_dim:
+                return arr
+            scale = float(max_dim) / float(max(h, w))
+            nw = max(16, int(round(w * scale)))
+            nh = max(16, int(round(h * scale)))
+            return np.asarray(Image.fromarray(arr).resize((nw, nh), Image.Resampling.BILINEAR), dtype=np.uint8)
+
+        if use_jpeg_base_color:
+            base_tex = self.add_jpeg_texture(pbr.base_color, sampler=sampler, quality=88)
+            norm_tex = self.add_png_texture(_cap_dim(pbr.normal_map, 512), sampler=sampler)
+            mr_tex = self.add_png_texture(_cap_dim(pbr.metallic_roughness, 256), sampler=sampler)
+            occ_tex = self.add_png_texture(_cap_dim(pbr.occlusion, 256), sampler=sampler)
+        else:
+            base_tex = self.add_png_texture(pbr.base_color, sampler=sampler)
+            norm_tex = self.add_png_texture(pbr.normal_map, sampler=sampler)
+            mr_tex = self.add_png_texture(pbr.metallic_roughness, sampler=sampler)
+            occ_tex = self.add_png_texture(pbr.occlusion, sampler=sampler)
         mat: dict[str, Any] = {
-            "name": f"mat_{pbr.name}",
+            "name": material_name if material_name is not None else f"mat_{pbr.name}",
             "doubleSided": bool(double_sided),
             "pbrMetallicRoughness": {
                 "baseColorTexture": {"index": base_tex},
@@ -398,15 +653,27 @@ class _GLBBuilder:
         metallic: float = 0.04,
         double_sided: bool = False,
         emissive_factor: tuple[float, float, float] | None = None,
+        material_name: str | None = None,
     ) -> int:
-        # Quantize cache key slightly so matching furniture parts share one embedded texture set
-        q_col = (int(color_rgb[0] // 4) * 4, int(color_rgb[1] // 4) * 4, int(color_rgb[2] // 4) * 4)
-        key = (kind, q_col, int(round(roughness * 20)), int(round(metallic * 20)))
+        # Canonicalize kind and quantize RGB/MR buckets so similar furniture/trim parts share one swatch set
+        canon = _canonical_proc_kind(kind)
+        q_col = (
+            int(min(240, max(0, round(color_rgb[0] / 24.0) * 24))),
+            int(min(240, max(0, round(color_rgb[1] / 24.0) * 24))),
+            int(min(240, max(0, round(color_rgb[2] / 24.0) * 24))),
+        )
+        key = (canon, q_col, int(round(roughness * 8)), int(round(metallic * 8)))
         if emissive_factor is None and key in self._proc_mat_cache:
             return self._proc_mat_cache[key]
-        pbr = _synthesize_procedural_pbr_maps(kind, color_rgb, roughness, metallic, size=128)
+        pbr = _synthesize_procedural_pbr_maps(canon, q_col if emissive_factor is None else color_rgb, roughness, metallic, size=128)
         pbr.name = name
-        idx = self.add_pbr_material(pbr, double_sided=double_sided, sampler=1, emissive_factor=emissive_factor)
+        idx = self.add_pbr_material(
+            pbr,
+            double_sided=double_sided,
+            sampler=1,
+            emissive_factor=emissive_factor,
+            material_name=material_name,
+        )
         if emissive_factor is None:
             self._proc_mat_cache[key] = idx
         return idx
@@ -586,7 +853,7 @@ def _export_room_glb(scene: RoomScene, out_path: Path, measurements: dict[str, A
             f_idx.extend([a, c, b])
     f_idx_arr = np.asarray(f_idx, dtype=np.uint32)
     f_mat = (
-        builder.add_pbr_material(scene.surface_maps["floor"], double_sided=False)
+        builder.add_pbr_material(scene.surface_maps["floor"], double_sided=False, use_jpeg_base_color=True)
         if "floor" in scene.surface_maps
         else builder.add_solid_material("mat_floor", (0.68, 0.54, 0.39, 1.0), roughness=0.45)
     )
@@ -621,7 +888,7 @@ def _export_room_glb(scene: RoomScene, out_path: Path, measurements: dict[str, A
             c_idx.extend([a, c, b])
     c_idx_arr = np.asarray(c_idx, dtype=np.uint32)
     c_mat = (
-        builder.add_pbr_material(scene.surface_maps["ceiling"], double_sided=False)
+        builder.add_pbr_material(scene.surface_maps["ceiling"], double_sided=False, use_jpeg_base_color=True)
         if "ceiling" in scene.surface_maps
         else builder.add_solid_material("mat_ceiling", (0.91, 0.90, 0.88, 1.0), roughness=0.90)
     )
@@ -664,7 +931,7 @@ def _export_room_glb(scene: RoomScene, out_path: Path, measurements: dict[str, A
             w_idx = np.array([0, 2, 1, 0, 3, 2], dtype=np.uint32)
 
         w_mat = (
-            builder.add_pbr_material(scene.surface_maps[wall.wall_id], double_sided=False)
+            builder.add_pbr_material(scene.surface_maps[wall.wall_id], double_sided=False, use_jpeg_base_color=True)
             if wall.wall_id in scene.surface_maps
             else builder.add_solid_material(f"mat_{wall.wall_id}", (0.86, 0.84, 0.80, 1.0), roughness=0.84)
         )
@@ -690,8 +957,8 @@ def _export_room_glb(scene: RoomScene, out_path: Path, measurements: dict[str, A
         tri_total += 2
 
     # 4. 3D Architectural Trim (Baseboards + Dollhouse Wall Top-Caps)
-    trim_mat = builder.add_procedural_pbr_material("trim_baseboard", "lacquer", (238, 236, 230), roughness=0.40, metallic=0.02)
-    cap_mat = builder.add_procedural_pbr_material("wall_top_cap", "lacquer", (222, 218, 210), roughness=0.58, metallic=0.02)
+    trim_mat = builder.add_procedural_pbr_material("trim_baseboard", "lacquer", (238, 236, 230), roughness=0.58, metallic=0.02)
+    cap_mat = builder.add_procedural_pbr_material("wall_top_cap", "lacquer", (222, 218, 210), roughness=0.60, metallic=0.02)
     base_d = max(0.010, ceil_h * 0.0056)  # ~0.015 m at 2.70 m ceiling
     base_h = max(0.060, ceil_h * 0.035)   # ~0.095 m
     cap_thick = max(0.060, ceil_h * 0.0444)  # ~0.120 m architectural wall thickness
@@ -729,7 +996,9 @@ def _export_room_glb(scene: RoomScene, out_path: Path, measurements: dict[str, A
                 base_h * 0.5,
                 z1 + tz * mid_u + nz * (base_d * 0.5),
             )
-            b_pos, b_nrm, b_uv, b_idx = _make_oriented_box_geometry(bc, wall.tangent, wall.inward_normal, (seg_len, base_h, base_d))
+            b_pos, b_nrm, b_uv, b_idx = _make_oriented_box_geometry(
+                bc, wall.tangent, wall.inward_normal, (seg_len, base_h, base_d), uv_scale_m=0.85
+            )
             bb_prims.append((b_pos, b_nrm, b_uv, b_idx, trim_mat))
             vert_total += len(b_pos)
             tri_total += len(b_idx) // 3
@@ -739,7 +1008,7 @@ def _export_room_glb(scene: RoomScene, out_path: Path, measurements: dict[str, A
                 builder.add_multipart_mesh_node(
                     f"trim_baseboard_{wall.index}",
                     bb_prims,
-                    extras={"entity_type": "trim"},
+                    extras={"entity_type": "trim", "wall_id": wall.wall_id},
                 )
             )
 
@@ -751,7 +1020,7 @@ def _export_room_glb(scene: RoomScene, out_path: Path, measurements: dict[str, A
             z1 + tz * mid_u - nz * (cap_thick * 0.5),
         )
         c_pos_b, c_nrm_b, c_uv_b, c_idx_b = _make_oriented_box_geometry(
-            cap_c, wall.tangent, wall.inward_normal, (wall.length_m + cap_thick, cap_h, cap_thick)
+            cap_c, wall.tangent, wall.inward_normal, (wall.length_m + cap_thick, cap_h, cap_thick), uv_scale_m=0.85
         )
         children.append(
             builder.add_mesh_node(
@@ -761,7 +1030,7 @@ def _export_room_glb(scene: RoomScene, out_path: Path, measurements: dict[str, A
                 c_uv_b,
                 c_idx_b,
                 cap_mat,
-                extras={"entity_type": "trim"},
+                extras={"entity_type": "trim", "wall_id": wall.wall_id},
             )
         )
         vert_total += len(c_pos_b)
@@ -774,7 +1043,7 @@ def _export_room_glb(scene: RoomScene, out_path: Path, measurements: dict[str, A
         roughness=0.06,
         metallic=0.14,
         alpha_blend=True,
-        double_sided=True,
+        double_sided=False,
     )
     sky_mat = builder.add_procedural_pbr_material(
         "window_sky_daylight",
@@ -782,14 +1051,15 @@ def _export_room_glb(scene: RoomScene, out_path: Path, measurements: dict[str, A
         (210, 234, 250),
         roughness=0.90,
         metallic=0.0,
-        double_sided=True,
+        double_sided=False,
         emissive_factor=(0.55, 0.62, 0.68),
+        material_name="window_sky_daylight",
     )
-    casing_mat = builder.add_procedural_pbr_material("opening_casing", "lacquer", (242, 240, 235), roughness=0.36, metallic=0.02)
-    mullion_mat = builder.add_procedural_pbr_material("window_mullion", "lacquer", (236, 234, 230), roughness=0.34, metallic=0.04)
-    door_wood_mat = builder.add_procedural_pbr_material("door_walnut", "wood", (116, 80, 54), roughness=0.40, metallic=0.04)
-    door_panel_mat = builder.add_procedural_pbr_material("door_walnut_panel", "wood", (96, 65, 43), roughness=0.44, metallic=0.04)
-    handle_brass_mat = builder.add_procedural_pbr_material("door_handle_brass", "metal", (204, 174, 102), roughness=0.22, metallic=0.88)
+    casing_mat = builder.add_procedural_pbr_material("opening_casing", "lacquer", (242, 240, 235), roughness=0.58, metallic=0.02)
+    mullion_mat = builder.add_procedural_pbr_material("window_mullion", "lacquer", (236, 234, 230), roughness=0.58, metallic=0.04)
+    door_wood_mat = builder.add_procedural_pbr_material("door_walnut", "wood", (116, 80, 54), roughness=0.46, metallic=0.04)
+    door_panel_mat = builder.add_procedural_pbr_material("door_walnut_panel", "wood", (96, 65, 43), roughness=0.50, metallic=0.04)
+    handle_brass_mat = builder.add_procedural_pbr_material("door_handle_brass", "metal", (204, 174, 102), roughness=0.28, metallic=0.86)
 
     for op in scene.openings:
         tx, _, tz = op.tangent
@@ -800,7 +1070,7 @@ def _export_room_glb(scene: RoomScene, out_path: Path, measurements: dict[str, A
 
         if op.opening_type == "window":
             w_prims = []
-            # Bright daylight exterior sky backing plane recessed slightly inside casing
+            # Single-sided inward-facing daylight sky backing plane (named window_sky_* for mood tinting & cutaway)
             sky_push = 0.005
             sp0 = np.array([cx - tx * (hw - 0.02) + nx * sky_push, cy - (hh - 0.02), cz - tz * (hw - 0.02) + nz * sky_push], dtype=np.float32)
             sp1 = np.array([cx + tx * (hw - 0.02) + nx * sky_push, cy - (hh - 0.02), cz + tz * (hw - 0.02) + nz * sky_push], dtype=np.float32)
@@ -811,7 +1081,22 @@ def _export_room_glb(scene: RoomScene, out_path: Path, measurements: dict[str, A
             s_uv = np.array([[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]], dtype=np.float32)
             tri_n = np.cross(sp1 - sp0, sp2 - sp0)
             s_idx = np.array([0, 1, 2, 0, 2, 3] if float(np.dot(tri_n, op.inward_normal)) >= 0.0 else [0, 2, 1, 0, 3, 2], dtype=np.uint32)
-            w_prims.append((s_pos, s_nrm, s_uv, s_idx, sky_mat))
+            sky_suffix = op.opening_id.removeprefix("window_")
+            children.append(
+                builder.add_mesh_node(
+                    f"window_sky_{sky_suffix}",
+                    s_pos,
+                    s_nrm,
+                    s_uv,
+                    s_idx,
+                    sky_mat,
+                    extras={
+                        "entity_type": "window_sky",
+                        "opening_id": op.opening_id,
+                        "wall_id": op.wall_id,
+                    },
+                )
+            )
             vert_total += 4
             tri_total += 2
 
@@ -838,12 +1123,12 @@ def _export_room_glb(scene: RoomScene, out_path: Path, measurements: dict[str, A
                         ((cx + tx * off_m + nx * 0.016, cy, cz + tz * off_m + nz * 0.016), (0.024, op.height_m - frame_w, 0.022), mullion_mat)
                     )
             for fc, fsz, fmat in frame_boxes:
-                fp, fn, fu, fi = _make_oriented_box_geometry(fc, op.tangent, op.inward_normal, fsz)
+                fp, fn, fu, fi = _make_oriented_box_geometry(fc, op.tangent, op.inward_normal, fsz, uv_scale_m=0.85)
                 w_prims.append((fp, fn, fu, fi, fmat))
                 vert_total += len(fp)
                 tri_total += len(fi) // 3
 
-            # Translucent reflective glazing plane in front of sky backdrop
+            # Single-sided inward translucent reflective glazing plane in front of sky backdrop
             g_push = 0.022
             gp0 = np.array([cx - tx * (hw - frame_w) + nx * g_push, cy - (hh - frame_w * 0.5), cz - tz * (hw - frame_w) + nz * g_push], dtype=np.float32)
             gp1 = np.array([cx + tx * (hw - frame_w) + nx * g_push, cy - (hh - frame_w * 0.5), cz + tz * (hw - frame_w) + nz * g_push], dtype=np.float32)
@@ -883,7 +1168,7 @@ def _export_room_glb(scene: RoomScene, out_path: Path, measurements: dict[str, A
                 ((cx + tx * (hw * 0.62) + nx * (leaf_d + 0.042), min(0.98, op.height_m * 0.48), cz + tz * (hw * 0.62) + nz * (leaf_d + 0.042)), (0.125, 0.022, 0.022), handle_brass_mat),
             ]
             for dc, dsz, dmat in door_boxes:
-                dp, dn, du, di = _make_oriented_box_geometry(dc, op.tangent, op.inward_normal, dsz)
+                dp, dn, du, di = _make_oriented_box_geometry(dc, op.tangent, op.inward_normal, dsz, uv_scale_m=0.85)
                 d_prims.append((dp, dn, du, di, dmat))
                 vert_total += len(dp)
                 tri_total += len(di) // 3
@@ -897,14 +1182,13 @@ def _export_room_glb(scene: RoomScene, out_path: Path, measurements: dict[str, A
             }
             children.append(builder.add_multipart_mesh_node(op.opening_id, d_prims, extras=extras))
 
-    # 6. Multi-part Semantic Furniture Meshes with Procedural PBR Material Maps
+    # 6. Multi-part Semantic Furniture Meshes with Organic Deduplicated PBR Materials & Beveled Cushions
     for furn in scene.furniture:
         fcx, fcy, fcz = furn.center_xyz
         prims = []
         if furn.parts:
             for pi, part in enumerate(furn.parts):
                 ox, oy, oz = part.offset_xyz
-                p_pos, p_nrm, p_uv, p_idx = _make_box_geometry((fcx + ox, fcy + oy, fcz + oz), part.size_xyz)
                 kind = getattr(part, "material_kind", "generic")
                 if kind == "generic":
                     if part.metallic >= 0.50:
@@ -915,6 +1199,22 @@ def _export_room_glb(scene: RoomScene, out_path: Path, measurements: dict[str, A
                         kind = "marble"
                     else:
                         kind = "wood"
+                shape = getattr(part, "shape", "box")
+                part_center = (fcx + ox, fcy + oy, fcz + oz)
+                if shape == "pillow":
+                    p_pos, p_nrm, p_uv, p_idx = _make_beveled_box_geometry(
+                        part_center, part.size_xyz, bevel_frac=0.38, pillow_bulge=0.14, uv_scale_m=0.75
+                    )
+                elif shape == "bevel":
+                    bulge = 0.025 if kind == "fabric" else 0.0
+                    bevel_f = 0.24 if kind == "fabric" else 0.16
+                    p_pos, p_nrm, p_uv, p_idx = _make_beveled_box_geometry(
+                        part_center, part.size_xyz, bevel_frac=bevel_f, pillow_bulge=bulge, uv_scale_m=0.85
+                    )
+                else:
+                    p_pos, p_nrm, p_uv, p_idx = _make_box_geometry(
+                        part_center, part.size_xyz, uv_scale_m=0.85
+                    )
                 mat_i = builder.add_procedural_pbr_material(
                     f"{furn.object_id}_p{pi}",
                     kind,
@@ -926,9 +1226,9 @@ def _export_room_glb(scene: RoomScene, out_path: Path, measurements: dict[str, A
                 vert_total += len(p_pos)
                 tri_total += len(p_idx) // 3
         else:
-            p_pos, p_nrm, p_uv, p_idx = _make_box_geometry(furn.center_xyz, furn.dimensions_xyz)
+            p_pos, p_nrm, p_uv, p_idx = _make_box_geometry(furn.center_xyz, furn.dimensions_xyz, uv_scale_m=0.85)
             mat_i = builder.add_procedural_pbr_material(
-                furn.object_id, "wood", furn.dominant_color_rgb, roughness=0.52, metallic=0.04
+                furn.object_id, "wood", furn.dominant_color_rgb, roughness=0.50, metallic=0.04
             )
             prims.append((p_pos, p_nrm, p_uv, p_idx, mat_i))
             vert_total += len(p_pos)
@@ -1492,6 +1792,7 @@ def _save_scene_metadata(scene: RoomScene, meta_path: Path) -> None:
                         "roughness": float(p.roughness),
                         "metallic": float(p.metallic),
                         "material_kind": str(getattr(p, "material_kind", "generic")),
+                        "shape": str(getattr(p, "shape", "box")),
                     }
                     for p in f.parts
                 ],
@@ -1506,10 +1807,15 @@ def rebuild_artifacts_from_scaled_measurements(
     artifacts_dir: Path,
     measurements: dict[str, Any],
     ratio: float,
+    *,
+    ratio_y: float | None = None,
 ) -> None:
     """Rescale room.ply + textures-backed RoomScene shell and re-export all 5 artifacts cleanly."""
     from app.pipeline.plane_extraction import build_walls_from_polygon
     from app.pipeline.types import FurnitureGeometry, FurniturePartMesh, LightPortal, OpeningGeometry, PBRMaterialMaps
+
+    r_xz = float(ratio)
+    r_y = float(ratio_y) if ratio_y is not None else r_xz
 
     meta_path = artifacts_dir / "scene_metadata.json"
     scene_meta: dict[str, Any] = {}
@@ -1545,9 +1851,9 @@ def rebuild_artifacts_from_scaled_measurements(
                     occlusion=ao_arr,
                 )
 
-    # Read & rescale PLY point cloud
+    # Read & rescale PLY point cloud (XZ by r_xz, Y by r_y)
     ply_path = artifacts_dir / "room.ply"
-    cloud = _read_ply_rescale(ply_path, ratio) if ply_path.is_file() else FusedPointCloud(
+    cloud = _read_ply_rescale(ply_path, r_xz, ratio_y=r_y) if ply_path.is_file() else FusedPointCloud(
         np.zeros((0, 3), np.float32), np.zeros((0, 3), np.float32), np.zeros((0, 3), np.uint8)
     )
 
@@ -1587,7 +1893,6 @@ def rebuild_artifacts_from_scaled_measurements(
         )
 
     furn_meta = scene_meta.get("furniture", {})
-    r = float(ratio)
     furniture: list[FurnitureGeometry] = []
     for f in measurements.get("furniture", []):
         fm = furn_meta.get(f["object_id"], {})
@@ -1600,12 +1905,13 @@ def rebuild_artifacts_from_scaled_measurements(
             col = p["color_rgb"]
             scaled_parts.append(
                 FurniturePartMesh(
-                    offset_xyz=(float(off[0]) * r, float(off[1]) * r, float(off[2]) * r),
-                    size_xyz=(max(float(sz[0]) * r, 0.01), max(float(sz[1]) * r, 0.01), max(float(sz[2]) * r, 0.01)),
+                    offset_xyz=(float(off[0]) * r_xz, float(off[1]) * r_y, float(off[2]) * r_xz),
+                    size_xyz=(max(float(sz[0]) * r_xz, 0.01), max(float(sz[1]) * r_y, 0.01), max(float(sz[2]) * r_xz, 0.01)),
                     color_rgb=(int(col[0]), int(col[1]), int(col[2])),
                     roughness=float(p.get("roughness", 0.72)),
                     metallic=float(p.get("metallic", 0.04)),
                     material_kind=str(p.get("material_kind", "generic")),
+                    shape=str(p.get("shape", "box")),
                 )
             )
         furniture.append(
@@ -1661,7 +1967,7 @@ def rebuild_artifacts_from_scaled_measurements(
     (artifacts_dir / "measurements.json").write_text(json.dumps(measurements, indent=2), encoding="utf-8")
 
 
-def _read_ply_rescale(path: Path, ratio: float) -> FusedPointCloud:
+def _read_ply_rescale(path: Path, ratio_xz: float, *, ratio_y: float | None = None) -> FusedPointCloud:
     raw = path.read_bytes()
     marker = b"end_header\n"
     idx = raw.find(marker)
@@ -1687,7 +1993,16 @@ def _read_ply_rescale(path: Path, ratio: float) -> FusedPointCloud:
         ]
     )
     arr = np.frombuffer(raw, dtype=dtype, count=n, offset=idx + len(marker)).copy()
-    pts = np.column_stack([arr["x"], arr["y"], arr["z"]]).astype(np.float32) * float(ratio)
+    rxz = float(ratio_xz)
+    ry = float(ratio_y) if ratio_y is not None else rxz
+    pts = np.column_stack([arr["x"] * rxz, arr["y"] * ry, arr["z"] * rxz]).astype(np.float32)
     nrms = np.column_stack([arr["nx"], arr["ny"], arr["nz"]]).astype(np.float32)
+    if abs(rxz - ry) > 1e-4:
+        # Inverse-transpose scaling for normals under anisotropic XZ/Y rescale
+        nrms[:, 0] /= max(rxz, 1e-4)
+        nrms[:, 1] /= max(ry, 1e-4)
+        nrms[:, 2] /= max(rxz, 1e-4)
+        nlen = np.maximum(np.linalg.norm(nrms, axis=1, keepdims=True), 1e-6)
+        nrms /= nlen
     cols = np.column_stack([arr["red"], arr["green"], arr["blue"]]).astype(np.uint8)
     return FusedPointCloud(points=pts, normals=nrms, colors=cols)

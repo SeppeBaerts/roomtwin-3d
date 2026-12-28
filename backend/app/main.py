@@ -40,7 +40,12 @@ from app.config import (
 from app.datasets.generator import ensure_all_datasets
 from app.datasets.specs import ALL_ROOM_SPECS
 from app.pipeline.exporters import rebuild_artifacts_from_scaled_measurements
-from app.pipeline.measurements import compute_calibration_ratio, measure_points, rescale_measurements_dict
+from app.pipeline.measurements import (
+    compute_calibration_axis_ratios,
+    compute_calibration_ratio,
+    measure_points,
+    rescale_measurements_dict,
+)
 from app.pipeline.orchestrator import run_reconstruction_pipeline
 from app.schemas import (
     CalibrateScaleRequest,
@@ -679,21 +684,37 @@ def create_app(
         except ValueError as exc:
             raise AppError(400, "INVALID_CALIBRATION", str(exc)) from exc
 
-        updated_m = rescale_measurements_dict(rec["measurements"], ratio)
-        art_dir = store.artifacts_dir(session_id)
-        rebuild_artifacts_from_scaled_measurements(art_dir, updated_m, ratio)
+        is_horizontal = True
+        if body.wall_id is None and body.point_a is not None and body.point_b is not None:
+            dx = float(body.point_b[0]) - float(body.point_a[0])
+            dy = float(body.point_b[1]) - float(body.point_a[1])
+            dz = float(body.point_b[2]) - float(body.point_a[2])
+            is_horizontal = abs(dy) <= 0.35 * max(math.hypot(dx, dz), 1e-6)
 
-        # Rescale preview camera positions consistently
+        r_xz, r_y, cal_note = compute_calibration_axis_ratios(
+            rec["measurements"], ratio, is_horizontal_span=is_horizontal
+        )
+        updated_m = rescale_measurements_dict(
+            rec["measurements"], r_xz, ratio_y=r_y, is_horizontal_span=is_horizontal
+        )
+        art_dir = store.artifacts_dir(session_id)
+        rebuild_artifacts_from_scaled_measurements(art_dir, updated_m, r_xz, ratio_y=r_y)
+
+        # Rescale preview camera positions consistently (XZ by r_xz, Y by r_y)
         artifacts = rec.get("artifacts")
         if artifacts and "preview_frames" in artifacts:
             new_pfs = []
             for pf in artifacts["preview_frames"]:
                 pose = list(pf["pose_c2w_4x4"])
-                pose[3] = round(pose[3] * ratio, 7)
-                pose[7] = round(pose[7] * ratio, 7)
-                pose[11] = round(pose[11] * ratio, 7)
+                pose[3] = round(pose[3] * r_xz, 7)
+                pose[7] = round(pose[7] * r_y, 7)
+                pose[11] = round(pose[11] * r_xz, 7)
                 new_pfs.append({**pf, "pose_c2w_4x4": pose})
             artifacts = {**artifacts, "preview_frames": new_pfs}
+
+        warnings = list(rec.get("warnings") or [])
+        if cal_note is not None:
+            warnings.append(cal_note)
 
         new_rev = int(rec.get("revision", 1)) + 1
         updated_rec = store.update(
@@ -703,6 +724,7 @@ def create_app(
             scale_factor=updated_m["scale_factor"],
             measurements=updated_m,
             artifacts=artifacts,
+            warnings=warnings,
         )
         return updated_rec
 

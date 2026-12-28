@@ -105,3 +105,96 @@ def test_rgb_only_with_scale_reference_and_custom_photos(tmp_path: Path) -> None
     assert res["scale_calibrated"] is True
     assert res["measurements"]["accuracy_estimate"]["confidence_level"] == "medium"
     assert res["quality_metrics"]["mesh_triangle_count"] >= 8
+
+
+def test_portrait_480x640_rgb_only_and_aspect_safe_calibrate_scale(datasets_root: Path, tmp_path: Path) -> None:
+    from fastapi.testclient import TestClient
+
+    from app.main import create_app
+    from app.pipeline.measurements import compute_calibration_axis_ratios, rescale_measurements_dict
+    from app.pipeline.rgb_sfm import estimate_intrinsics_from_exif
+
+    # 1. Portrait intrinsics prior uses diagonal-based wide-angle FOV (not narrow 55 deg HFOV)
+    intr_p = estimate_intrinsics_from_exif(None, 480, 640)
+    assert intr_p.width == 480 and intr_p.height == 640
+    assert abs(intr_p.fx - (0.85 * (480**2 + 640**2) ** 0.5 * 0.65)) < 1e-2
+
+    # 2. Build 6 portrait 480x640 RGB-only frames cropped from modern_living_room and run reconstruction
+    ds_dir = datasets_root / "modern_living_room"
+    in_dir = tmp_path / "portrait_frames"
+    in_dir.mkdir()
+    tuples = []
+    for i in range(6):
+        src = Image.open(ds_dir / f"frame_{i:03d}.jpg").convert("RGB")
+        sw, sh = src.size
+        # Center-crop to 3:4 portrait aspect then resize to exact 480x640
+        crop_w = int(round(sh * 0.75))
+        left = max(0, (sw - crop_w) // 2)
+        portrait = src.crop((left, 0, left + crop_w, sh)).resize((480, 640), Image.Resampling.LANCZOS)
+        fname = f"portrait_{i:02d}.jpg"
+        portrait.save(in_dir / fname, format="JPEG", quality=92)
+        tuples.append((f"portrait_{i:02d}", fname, None, None))
+
+    art_dir = tmp_path / "portrait_out"
+    res = run_reconstruction_pipeline(
+        session_id="ses_portrait_rgb",
+        input_dir=in_dir,
+        artifacts_dir=art_dir,
+        sensor_mode="rgb_only",
+        manifest=None,
+        frame_filenames=tuples,
+    )
+    m = res["measurements"]
+    validate_measurements(m)
+    assert res["sensor_mode"] == "rgb_only"
+    assert res["scale_calibrated"] is False
+    # Aspect clamp prevents collapsed 1.8x2.5m footprints
+    bbox = m["summary"]["bounding_box_m"]
+    assert max(bbox["width_x"], bbox["depth_z"]) >= 2.8, f"Portrait room collapsed: {bbox}"
+
+    # 3. Aspect-safe /calibrate-scale keeps ceiling height inside [2.15, 3.85] m on extreme rgb_only scale ratios
+    extreme_m = json.loads(json.dumps(m))
+    extreme_m["walls"][0]["length_m"] = 1.80
+    r_xz, r_y, note = compute_calibration_axis_ratios(extreme_m, 3.0, is_horizontal_span=True)
+    assert abs(r_xz - 3.0) < 1e-6
+    assert note is not None and "Aspect-safe" in note
+    scaled = rescale_measurements_dict(extreme_m, 3.0, is_horizontal_span=True)
+    validate_measurements(scaled)
+    assert 2.15 <= scaled["summary"]["ceiling_height_m"] <= 3.85
+    assert 2.40 <= scaled["summary"]["ceiling_height_m"] <= 3.40
+    # Confirm exact horizontal wall scaling on wall_0
+    orig_w0 = m["walls"][0]["length_m"]
+    scaled_w0 = scaled["walls"][0]["length_m"]
+    assert abs(scaled_w0 - orig_w0 * 3.0) < 0.02
+
+    # Uniform scaling preserved when ceiling height stays inside [2.15, 3.85] m
+    r_xz_u, r_y_u, note_u = compute_calibration_axis_ratios(m, 1.05, is_horizontal_span=True)
+    assert r_xz_u == r_y_u == 1.05
+    assert note_u is None
+
+    # 4. End-to-end API /calibrate-scale appends warning note when clamping Y
+    app = create_app(sessions_root=tmp_path / "ses_cal", datasets_root=datasets_root, auto_generate_datasets=False)
+    with TestClient(app) as client:
+        files = [("frames", (fname, (in_dir / fname).read_bytes(), "image/jpeg")) for _, fname, _, _ in tuples]
+        r_post = client.post("/api/sessions", files=files, data={"sensor_mode": "rgb_only"})
+        assert r_post.status_code == 202
+        sid = r_post.json()["session_id"]
+        import time
+        deadline = time.monotonic() + 30.0
+        done = {}
+        while time.monotonic() < deadline:
+            done = client.get(f"/api/sessions/{sid}").json()
+            if done["status"] in ("completed", "failed"):
+                break
+            time.sleep(0.15)
+        assert done["status"] == "completed"
+        w0_len = done["measurements"]["walls"][0]["length_m"]
+        r_cal = client.post(
+            f"/api/sessions/{sid}/calibrate-scale",
+            json={"wall_id": "wall_0", "known_distance_m": round(w0_len * 3.0, 2)},
+        )
+        assert r_cal.status_code == 200
+        cal = r_cal.json()
+        assert 2.40 <= cal["measurements"]["summary"]["ceiling_height_m"] <= 3.40
+        assert any("aspect-safe" in w.lower() for w in cal["warnings"])
+

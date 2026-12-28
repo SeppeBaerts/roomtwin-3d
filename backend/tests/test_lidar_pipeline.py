@@ -84,3 +84,43 @@ def test_lidar_accuracy_all_three_rooms(
             assert "Bed" in labels and "Wardrobe" in labels, (
                 f"Expected Bed and Wardrobe in master_bedroom, got {labels}"
             )
+
+
+def test_bogus_furniture_oversized_and_sliver_rejection() -> None:
+    import numpy as np
+
+    from app.pipeline.plane_extraction import _detect_furniture_clusters, build_walls_from_polygon
+    from app.pipeline.types import FusedPointCloud
+
+    rng = np.random.default_rng(123)
+    poly = [(-2.5, -2.0), (2.5, -2.0), (2.5, 2.0), (-2.5, 2.0)]  # 20 m2 room
+    ceil_h = 2.70
+    walls = build_walls_from_polygon(poly, ceil_h)
+
+    # 1. Oversized bogus blob (3.2 x 3.2 m = 10.24 m2 > 42% of 20 m2) must be rejected in BOTH modes
+    big_pts = np.column_stack([
+        rng.uniform(-1.6, 1.6, size=1800),
+        rng.uniform(0.2, 2.4, size=1800),
+        rng.uniform(-1.6, 1.6, size=1800),
+    ]).astype(np.float32)
+    big_cloud = FusedPointCloud(
+        points=big_pts,
+        normals=np.tile(np.array([[0.0, 1.0, 0.0]], dtype=np.float32), (big_pts.shape[0], 1)),
+        colors=np.full((big_pts.shape[0], 3), 180, dtype=np.uint8),
+    )
+    assert _detect_furniture_clusters(big_cloud, poly, walls, ceil_h, is_rgbd=False) == []
+    assert _detect_furniture_clusters(big_cloud, poly, walls, ceil_h, is_rgbd=True) == []
+
+    # 2. Narrow/tall wall-hugging noisy LiDAR corner sliver (0.37 x 2.47 x 0.40 m near east wall) must be rejected
+    sliver_pts = np.column_stack([
+        rng.uniform(2.05, 2.42, size=500),
+        rng.uniform(0.10, 2.57, size=500),
+        rng.uniform(-0.20, 0.20, size=500),
+    ]).astype(np.float32)
+    sliver_cloud = FusedPointCloud(
+        points=sliver_pts,
+        normals=np.tile(np.array([[-1.0, 0.0, 0.0]], dtype=np.float32), (sliver_pts.shape[0], 1)),
+        colors=np.full((sliver_pts.shape[0], 3), 160, dtype=np.uint8),
+    )
+    assert _detect_furniture_clusters(sliver_cloud, poly, walls, ceil_h, is_rgbd=True) == []
+

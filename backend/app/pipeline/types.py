@@ -88,6 +88,7 @@ class FurniturePartMesh:
     roughness: float = 0.72
     metallic: float = 0.04
     material_kind: str = "generic"
+    shape: str = "box"
 
 
 @dataclass

@@ -66,12 +66,24 @@ def test_glb_structure_nodes_pbr_and_no_nans(lidar_runs: dict[str, tuple[dict[st
             assert "normalTexture" in mat
             assert "occlusionTexture" in mat
 
-        # Verify embedded PNGs have genuine pixel variance (not flat colors!)
+        # Verify embedded JPEG baseColor + crisp PNG normal/MR/AO for opaque floor/ceiling/walls
         floor_base_tex = mat_by_name["mat_floor"]["pbrMetallicRoughness"]["baseColorTexture"]["index"]
-        src_img_idx = gltf["textures"][floor_base_tex]["source"]
-        bv = gltf["bufferViews"][gltf["images"][src_img_idx]["bufferView"]]
-        png_bytes = bin_chunk[bv["byteOffset"] : bv["byteOffset"] + bv["byteLength"]]
+        floor_img_meta = gltf["images"][gltf["textures"][floor_base_tex]["source"]]
+        assert floor_img_meta["mimeType"] == "image/jpeg"
+        bv = gltf["bufferViews"][floor_img_meta["bufferView"]]
+        jpg_bytes = bin_chunk[bv["byteOffset"] : bv["byteOffset"] + bv["byteLength"]]
+        assert jpg_bytes[:3] == b"\xff\xd8\xff"
+
+        floor_norm_tex = mat_by_name["mat_floor"]["normalTexture"]["index"]
+        norm_img_meta = gltf["images"][gltf["textures"][floor_norm_tex]["source"]]
+        assert norm_img_meta["mimeType"] == "image/png"
+        bv_n = gltf["bufferViews"][norm_img_meta["bufferView"]]
+        png_bytes = bin_chunk[bv_n["byteOffset"] : bv_n["byteOffset"] + bv_n["byteLength"]]
         assert png_bytes[:8] == b"\x89PNG\r\n\x1a\n"
+
+        # GLB payload budget (< 4.5 MB for fast phone loading)
+        glb_size_mb = glb_path.stat().st_size / (1024.0 * 1024.0)
+        assert glb_size_mb < 4.5, f"{ds_id} GLB too large: {glb_size_mb:.2f} MB (expected < 4.5 MB)"
 
         disk_floor = np.asarray(Image.open(art_dir / "textures" / "floor_basecolor.png"))
         assert disk_floor.shape == (1024, 1024, 3), f"{ds_id} expected 1024x1024 floor texture, got {disk_floor.shape}"
@@ -80,7 +92,7 @@ def test_glb_structure_nodes_pbr_and_no_nans(lidar_runs: dict[str, tuple[dict[st
         assert disk_norm.shape == disk_floor.shape
         assert disk_norm[:, :, 2].mean() > 180.0
 
-        # Verify 3D dollhouse wall top-caps, multi-part 3D openings, and textured PBR furniture
+        # Verify 3D dollhouse wall top-caps, multi-part 3D openings, single-sided window_sky_*, and textured PBR furniture
         for wi in range(wall_count):
             assert f"trim_wall_cap_{wi}" in node_names, f"{ds_id} missing 3D wall top-cap trim_wall_cap_{wi}"
         node_by_name = {n["name"]: n for n in gltf["nodes"]}
@@ -88,6 +100,11 @@ def test_glb_structure_nodes_pbr_and_no_nans(lidar_runs: dict[str, tuple[dict[st
             op_node = node_by_name[op["opening_id"]]
             op_prims = gltf["meshes"][op_node["mesh"]]["primitives"]
             assert len(op_prims) >= 5, f"{ds_id} {op['opening_id']} should be a 3D multi-part assembly, got {len(op_prims)} prims"
+            if op["opening_type"] == "window":
+                sky_suffix = op["opening_id"].removeprefix("window_")
+                assert f"window_sky_{sky_suffix}" in node_names, f"{ds_id} missing window_sky_{sky_suffix}"
+        if "window_sky_daylight" in mat_by_name:
+            assert mat_by_name["window_sky_daylight"]["doubleSided"] is False
         for furn in res["measurements"]["furniture"]:
             f_node = node_by_name[furn["object_id"]]
             f_prims = gltf["meshes"][f_node["mesh"]]["primitives"]
@@ -159,3 +176,62 @@ def test_zero_emojis_across_entire_backend() -> None:
                     violations.append(f"{p}:{lineno}: U+{ord(ch):04X}")
                     break
     assert not violations, f"No-emoji violations found: {violations}"
+
+
+def test_organic_pbr_dedup_and_beveled_cushions() -> None:
+    from app.pipeline.exporters import (
+        _GLBBuilder,
+        _make_beveled_box_geometry,
+        _make_box_geometry,
+        _synthesize_procedural_pbr_maps,
+    )
+
+    # 1. Verify organic matte PBR maps have low contrast (no harsh periodic 18-24% sine stripes)
+    for kind, col, r_lo, r_hi, m_lo, m_hi in [
+        ("fabric", (190, 184, 174), 0.84, 0.96, 0.0, 0.05),
+        ("wood", (134, 96, 66), 0.40, 0.60, 0.0, 0.09),
+        ("cabinet", (212, 208, 200), 0.54, 0.67, 0.0, 0.07),
+        ("marble", (228, 226, 222), 0.20, 0.35, 0.0, 0.09),
+        ("metal", (196, 168, 98), 0.23, 0.39, 0.76, 0.90),
+    ]:
+        pbr = _synthesize_procedural_pbr_maps(kind, col, (r_lo + r_hi) * 0.5, (m_lo + m_hi) * 0.5, size=128)
+        lum = pbr.base_color.mean(axis=2)
+        # Subtle organic variation: std must be low (< 8.5 for non-marble, < 14 for marble)
+        assert lum.std() < (14.0 if kind == "marble" else 8.5), f"{kind} contrast too high: std={lum.std():.2f}"
+        # Normal map should stay gentle (Z mean > 240 out of 255)
+        assert pbr.normal_map[..., 2].mean() > 240.0, f"{kind} normal relief too harsh: {pbr.normal_map[..., 2].mean():.1f}"
+        r_mean = pbr.metallic_roughness[..., 1].mean() / 255.0
+        m_mean = pbr.metallic_roughness[..., 2].mean() / 255.0
+        assert r_lo <= r_mean <= r_hi, f"{kind} roughness {r_mean:.3f} outside [{r_lo}, {r_hi}]"
+        assert m_lo <= m_mean <= m_hi, f"{kind} metallic {m_mean:.3f} outside [{m_lo}, {m_hi}]"
+
+    # Verify zero dominant narrowband high-frequency sine spike on fabric/wood/metal FFT
+    for kind, col in (("fabric", (190, 184, 174)), ("wood", (134, 96, 66)), ("metal", (196, 168, 98))):
+        pbr = _synthesize_procedural_pbr_maps(kind, col, 0.88 if kind == "fabric" else 0.48 if kind == "wood" else 0.30, 0.84 if kind == "metal" else 0.03, size=128)
+        gray = pbr.base_color.mean(axis=2) - pbr.base_color.mean()
+        spec = np.abs(np.fft.fftshift(np.fft.fft2(gray)))
+        spec[60:69, 60:69] = 0.0  # exclude DC & very low frequency
+        # Peak-to-RMS ratio stays low without periodic sine lines
+        rms = float(np.sqrt(np.mean(spec * spec))) + 1e-6
+        assert float(spec.max()) / rms < 28.0, f"{kind} shows periodic stripe spike in FFT: {spec.max() / rms:.1f}"
+
+    # 2. Material swatch deduplication merges close RGB/roughness/alias pairs
+    builder = _GLBBuilder()
+    m1 = builder.add_procedural_pbr_material("cab_a", "cabinet", (220, 218, 212), roughness=0.58, metallic=0.03)
+    m2 = builder.add_procedural_pbr_material("cab_b", "lacquer", (222, 216, 210), roughness=0.60, metallic=0.04)
+    m3 = builder.add_procedural_pbr_material("cab_c", "matte", (218, 220, 214), roughness=0.59, metallic=0.02)
+    assert m1 == m2 == m3, f"Expected deduplicated material indices, got {(m1, m2, m3)}"
+    assert len(builder._materials) == 1
+
+    # 3. Physical-meter-scaled box UVs differ between thin and wide faces
+    _, _, uv_wide, _ = _make_box_geometry((0.0, 0.0, 0.0), (2.4, 0.8, 0.4), uv_scale_m=0.8)
+    assert abs(uv_wide[:, 0].max() - 3.0) < 1e-4
+
+    # 4. Beveled/pillowed cushion geometry has ~80-140 tris and valid finite outward normals
+    pos, nrm, uvs, idxs = _make_beveled_box_geometry((0.0, 0.5, 0.0), (0.6, 0.16, 0.6), bevel_frac=0.32, pillow_bulge=0.14)
+    tri_count = len(idxs) // 3
+    assert 80 <= tri_count <= 140, f"Expected 80-140 tris for beveled cushion, got {tri_count}"
+    assert np.all(np.isfinite(pos)) and np.all(np.isfinite(nrm)) and np.all(np.isfinite(uvs))
+    n_lens = np.linalg.norm(nrm, axis=1)
+    assert np.allclose(n_lens, 1.0, atol=1e-3)
+

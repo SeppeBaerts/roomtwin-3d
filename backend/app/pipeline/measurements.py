@@ -264,16 +264,58 @@ def compute_calibration_ratio(
     return ratio
 
 
-def rescale_measurements_dict(measurements: dict[str, Any], ratio: float) -> dict[str, Any]:
-    """Uniformly rescale a measurements.json dict by `ratio` and mark scale_calibrated=True."""
+def compute_calibration_axis_ratios(
+    measurements: dict[str, Any],
+    ratio: float,
+    *,
+    is_horizontal_span: bool = True,
+) -> tuple[float, float, str | None]:
+    """Return (ratio_xz, ratio_y, warning_note).
+
+    Preserves exact uniform scaling whenever ceiling height stays within [2.15, 3.85] m
+    or for metric depth modes. For rgb_only horizontal spans that would explode or crush
+    ceiling height outside [2.15, 3.85] m, scales XZ by exact ratio and clamps Y inside
+    [2.40, 3.40] m.
+    """
     r = float(ratio)
-    new_poly = [[round(x * r, 4), round(z * r, 4)] for x, z in measurements["floor_polygon_xz"]]
-    ceil_h = round(float(measurements["summary"]["ceiling_height_m"]) * r, 4)
+    mode = measurements.get("accuracy_estimate", {}).get("mode", "")
+    old_h = float(measurements["summary"]["ceiling_height_m"])
+    raw_h = old_h * r
+    if mode == "rgb_only" and is_horizontal_span and (raw_h < 2.15 or raw_h > 3.85):
+        clamped_h = float(np.clip(raw_h, 2.40, 3.40))
+        r_y = clamped_h / max(old_h, 0.1)
+        note = (
+            f"Aspect-safe scale calibration applied: scaled XZ by {r:.3f}x and clamped "
+            f"ceiling height from {raw_h:.2f} m to {clamped_h:.2f} m (Y ratio {r_y:.3f}x) "
+            f"to stay within sane architectural bounds [2.15, 3.85] m."
+        )
+        return r, r_y, note
+    return r, r, None
+
+
+def rescale_measurements_dict(
+    measurements: dict[str, Any],
+    ratio: float,
+    *,
+    ratio_y: float | None = None,
+    is_horizontal_span: bool = True,
+) -> dict[str, Any]:
+    """Rescale a measurements.json dict by `ratio` (aspect-safe Y clamp for extreme rgb_only) and mark scale_calibrated=True."""
+    if ratio_y is None:
+        r_xz, r_y, _ = compute_calibration_axis_ratios(
+            measurements, ratio, is_horizontal_span=is_horizontal_span
+        )
+    else:
+        r_xz = float(ratio)
+        r_y = float(ratio_y)
+
+    new_poly = [[round(x * r_xz, 4), round(z * r_xz, 4)] for x, z in measurements["floor_polygon_xz"]]
+    ceil_h = round(float(measurements["summary"]["ceiling_height_m"]) * r_y, 4)
 
     new_walls = []
     for w in measurements["walls"]:
-        sx, sz = w["start_xz"][0] * r, w["start_xz"][1] * r
-        ex, ez = w["end_xz"][0] * r, w["end_xz"][1] * r
+        sx, sz = w["start_xz"][0] * r_xz, w["start_xz"][1] * r_xz
+        ex, ez = w["end_xz"][0] * r_xz, w["end_xz"][1] * r_xz
         wlen = math.hypot(ex - sx, ez - sz)
         new_walls.append(
             {
@@ -291,11 +333,15 @@ def rescale_measurements_dict(measurements: dict[str, Any], ratio: float) -> dic
         new_openings.append(
             {
                 **op,
-                "offset_along_wall_m": round(op["offset_along_wall_m"] * r, 4),
-                "width_m": round(op["width_m"] * r, 4),
-                "height_m": round(op["height_m"] * r, 4),
-                "sill_height_m": round(op["sill_height_m"] * r, 4),
-                "center_xyz": [round(v * r, 4) for v in op["center_xyz"]],
+                "offset_along_wall_m": round(op["offset_along_wall_m"] * r_xz, 4),
+                "width_m": round(op["width_m"] * r_xz, 4),
+                "height_m": round(op["height_m"] * r_y, 4),
+                "sill_height_m": round(op["sill_height_m"] * r_y, 4),
+                "center_xyz": [
+                    round(op["center_xyz"][0] * r_xz, 4),
+                    round(op["center_xyz"][1] * r_y, 4),
+                    round(op["center_xyz"][2] * r_xz, 4),
+                ],
             }
         )
 
@@ -304,8 +350,16 @@ def rescale_measurements_dict(measurements: dict[str, Any], ratio: float) -> dic
         new_furniture.append(
             {
                 **f,
-                "center_xyz": [round(v * r, 4) for v in f["center_xyz"]],
-                "dimensions_xyz": [round(max(v * r, 0.05), 4) for v in f["dimensions_xyz"]],
+                "center_xyz": [
+                    round(f["center_xyz"][0] * r_xz, 4),
+                    round(f["center_xyz"][1] * r_y, 4),
+                    round(f["center_xyz"][2] * r_xz, 4),
+                ],
+                "dimensions_xyz": [
+                    round(max(f["dimensions_xyz"][0] * r_xz, 0.05), 4),
+                    round(max(f["dimensions_xyz"][1] * r_y, 0.05), 4),
+                    round(max(f["dimensions_xyz"][2] * r_xz, 0.05), 4),
+                ],
             }
         )
 
@@ -314,9 +368,13 @@ def rescale_measurements_dict(measurements: dict[str, Any], ratio: float) -> dic
         new_portals.append(
             {
                 **lp,
-                "position_xyz": [round(v * r, 4) for v in lp["position_xyz"]],
-                "width_m": round(lp["width_m"] * r, 4),
-                "height_m": round(lp["height_m"] * r, 4),
+                "position_xyz": [
+                    round(lp["position_xyz"][0] * r_xz, 4),
+                    round(lp["position_xyz"][1] * r_y, 4),
+                    round(lp["position_xyz"][2] * r_xz, 4),
+                ],
+                "width_m": round(lp["width_m"] * r_xz, 4),
+                "height_m": round(lp["height_m"] * r_y, 4),
             }
         )
 
@@ -326,10 +384,10 @@ def rescale_measurements_dict(measurements: dict[str, Any], ratio: float) -> dic
 
     new_annotations = []
     for ann in measurements.get("annotations", []):
-        sa = [round(v * r, 4) for v in ann["snapped_point_a"]]
-        sb = [round(v * r, 4) for v in ann["snapped_point_b"]]
-        ra = [round(v * r, 4) for v in ann["raw_point_a"]]
-        rb = [round(v * r, 4) for v in ann["raw_point_b"]]
+        sa = [round(ann["snapped_point_a"][0] * r_xz, 4), round(ann["snapped_point_a"][1] * r_y, 4), round(ann["snapped_point_a"][2] * r_xz, 4)]
+        sb = [round(ann["snapped_point_b"][0] * r_xz, 4), round(ann["snapped_point_b"][1] * r_y, 4), round(ann["snapped_point_b"][2] * r_xz, 4)]
+        ra = [round(ann["raw_point_a"][0] * r_xz, 4), round(ann["raw_point_a"][1] * r_y, 4), round(ann["raw_point_a"][2] * r_xz, 4)]
+        rb = [round(ann["raw_point_b"][0] * r_xz, 4), round(ann["raw_point_b"][1] * r_y, 4), round(ann["raw_point_b"][2] * r_xz, 4)]
         dx, dy, dz = sb[0] - sa[0], sb[1] - sa[1], sb[2] - sa[2]
         new_annotations.append(
             {
@@ -361,7 +419,7 @@ def rescale_measurements_dict(measurements: dict[str, Any], ratio: float) -> dic
     updated: dict[str, Any] = {
         **measurements,
         "scale_calibrated": True,
-        "scale_factor": round(old_scale * r, 5),
+        "scale_factor": round(old_scale * r_xz, 5),
         "accuracy_estimate": new_accuracy,
         "summary": {
             "floor_area_m2": floor_area,
