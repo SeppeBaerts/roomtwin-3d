@@ -412,185 +412,240 @@ def reconstruct_rgb_only(
             if len(matches) >= min_match:
                 pair_matches[(i, j)] = matches
 
-    # Choose best seed pair with strong inlier count & parallax
-    best_pair: tuple[int, int] | None = None
-    best_score = 0
-    best_pose_res = None
-    for (i, j), matches in sorted(pair_matches.items(), key=lambda kv: len(kv[1]), reverse=True)[:12]:
-        ok, r_mat, t_vec, pts_a, pts_b, keep = _estimate_relative_pose(
-            features[i][0], features[j][0], matches, k_mats[i], k_mats[j], allow_fallback=is_portrait
-        )
-        if not ok:
-            continue
-        score = int(np.count_nonzero(keep))
-        if score > best_score:
-            best_score = score
-            best_pair = (i, j)
-            best_pose_res = (r_mat, t_vec, pts_a, pts_b, keep, matches)
+    def _register_pose_graph(
+        matches_map: dict[tuple[int, int], list[cv2.DMatch]],
+    ) -> tuple[
+        dict[int, np.ndarray],
+        list[np.ndarray],
+        list[np.ndarray],
+        dict[int, list[np.ndarray]],
+        dict[int, list[np.ndarray]],
+        dict[tuple[int, int], np.ndarray],
+        int,
+    ]:
+        # Choose best seed pair with strong inlier count & parallax
+        best_pair: tuple[int, int] | None = None
+        best_score = 0
+        best_pose_res = None
+        for (i, j), matches in sorted(matches_map.items(), key=lambda kv: len(kv[1]), reverse=True)[:12]:
+            ok, r_mat, t_vec, pts_a, pts_b, keep = _estimate_relative_pose(
+                features[i][0], features[j][0], matches, k_mats[i], k_mats[j], allow_fallback=is_portrait
+            )
+            if not ok:
+                continue
+            score = int(np.count_nonzero(keep))
+            if score > best_score:
+                best_score = score
+                best_pair = (i, j)
+                best_pose_res = (r_mat, t_vec, pts_a, pts_b, keep, matches)
 
-    poses_cv_w2c: dict[int, np.ndarray] = {}
-    all_pts_cv: list[np.ndarray] = []
-    all_col: list[np.ndarray] = []
-    per_frame_uv: dict[int, list[np.ndarray]] = {i: [] for i in range(n)}
-    per_frame_d: dict[int, list[np.ndarray]] = {i: [] for i in range(n)}
+        p_w2c: dict[int, np.ndarray] = {}
+        pts_cv_list: list[np.ndarray] = []
+        col_list: list[np.ndarray] = []
+        pf_uv: dict[int, list[np.ndarray]] = {i: [] for i in range(n)}
+        pf_d: dict[int, list[np.ndarray]] = {i: [] for i in range(n)}
+        lm_map: dict[tuple[int, int], np.ndarray] = {}
+        recovered = 0
 
-    # Track 3D landmarks keyed by (frame_idx, kp_idx) for consistent relative scale chaining
-    kp_to_3d: dict[tuple[int, int], np.ndarray] = {}
-    sfm_recovered_count = 0
+        if best_pair is not None and best_pose_res is not None:
+            seed_i, seed_j = best_pair
+            r_ij, t_ij, pts_a, pts_b, keep_mask, matches = best_pose_res
+            p_i = np.eye(4, dtype=np.float64)
+            p_j = np.eye(4, dtype=np.float64)
+            p_j[0:3, 0:3] = r_ij
+            p_j[0:3, 3] = t_ij.ravel()
+            p_w2c[seed_i] = p_i
+            p_w2c[seed_j] = p_j
+            recovered = 2
 
-    if best_pair is not None and best_pose_res is not None:
-        seed_i, seed_j = best_pair
-        r_ij, t_ij, pts_a, pts_b, keep_mask, matches = best_pose_res
-        p_i = np.eye(4, dtype=np.float64)
-        p_j = np.eye(4, dtype=np.float64)
-        p_j[0:3, 0:3] = r_ij
-        p_j[0:3, 3] = t_ij.ravel()
-        poses_cv_w2c[seed_i] = p_i
-        poses_cv_w2c[seed_j] = p_j
-        sfm_recovered_count = 2
+            pts3d, tri_mask = _triangulate_inliers(k_mats[seed_i], k_mats[seed_j], pts_a, pts_b, p_i, p_j)
+            kept_matches = [m for m, k in zip(matches, keep_mask) if k]
+            valid_matches = [m for m, ok in zip(kept_matches, tri_mask) if ok]
+            for pt3, m in zip(pts3d, valid_matches):
+                lm_map[(seed_i, m.queryIdx)] = pt3
+                lm_map[(seed_j, m.trainIdx)] = pt3
+            if pts3d.shape[0] > 0:
+                pts_cv_list.append(pts3d)
+                uv_a = pts_a[tri_mask]
+                cols = _sample_rgb_at_uv(frames[seed_i].rgb, uv_a)
+                col_list.append(cols)
+                pf_uv[seed_i].append(uv_a)
+                pf_d[seed_i].append(pts3d[:, 2])
+                c_j = (p_j[0:3, 0:3] @ pts3d.T + p_j[0:3, 3:4]).T
+                pf_uv[seed_j].append(pts_b[tri_mask])
+                pf_d[seed_j].append(c_j[:, 2])
 
-        pts3d, tri_mask = _triangulate_inliers(k_mats[seed_i], k_mats[seed_j], pts_a, pts_b, p_i, p_j)
-        kept_matches = [m for m, k in zip(matches, keep_mask) if k]
-        valid_matches = [m for m, ok in zip(kept_matches, tri_mask) if ok]
-        for pt3, m in zip(pts3d, valid_matches):
-            kp_to_3d[(seed_i, m.queryIdx)] = pt3
-            kp_to_3d[(seed_j, m.trainIdx)] = pt3
-        if pts3d.shape[0] > 0:
-            all_pts_cv.append(pts3d)
-            uv_a = pts_a[tri_mask]
-            cols = _sample_rgb_at_uv(frames[seed_i].rgb, uv_a)
-            all_col.append(cols)
-            per_frame_uv[seed_i].append(uv_a)
-            per_frame_d[seed_i].append(pts3d[:, 2])
-            c_j = (p_j[0:3, 0:3] @ pts3d.T + p_j[0:3, 3:4]).T
-            per_frame_uv[seed_j].append(pts_b[tri_mask])
-            per_frame_d[seed_j].append(c_j[:, 2])
+            # Incremental PnP / Essential-matrix registration for remaining frames
+            for _ in range(n):
+                added = False
+                for idx in range(n):
+                    if idx in p_w2c:
+                        continue
+                    # First try PnP against already-triangulated 3D landmarks
+                    obj_pts = []
+                    img_pts = []
+                    for prev in list(p_w2c.keys()):
+                        key = (min(prev, idx), max(prev, idx))
+                        ms = matches_map.get(key)
+                        if not ms:
+                            continue
+                        for m in ms:
+                            p_kp = m.queryIdx if prev < idx else m.trainIdx
+                            c_kp = m.trainIdx if prev < idx else m.queryIdx
+                            pt3 = lm_map.get((prev, p_kp))
+                            if pt3 is not None:
+                                obj_pts.append(pt3)
+                                img_pts.append(features[idx][0][c_kp].pt)
+                    if len(obj_pts) >= 12:
+                        obj_arr = np.asarray(obj_pts, dtype=np.float64)
+                        img_arr = np.asarray(img_pts, dtype=np.float64)
+                        ok_pnp, rvec, tvec, inl = cv2.solvePnPRansac(
+                            obj_arr,
+                            img_arr,
+                            k_mats[idx],
+                            None,
+                            reprojectionError=4.0,
+                            confidence=0.99,
+                            iterationsCount=120,
+                        )
+                        if ok_pnp and inl is not None and len(inl) >= 8:
+                            rmat, _ = cv2.Rodrigues(rvec)
+                            p_cur = np.eye(4, dtype=np.float64)
+                            p_cur[0:3, 0:3] = rmat
+                            p_cur[0:3, 3] = tvec.ravel()
+                            p_w2c[idx] = p_cur
+                            recovered += 1
+                            added = True
+                            _triangulate_with_neighbors(
+                                idx,
+                                p_w2c,
+                                matches_map,
+                                features,
+                                k_mats,
+                                frames,
+                                lm_map,
+                                pts_cv_list,
+                                col_list,
+                                pf_uv,
+                                pf_d,
+                            )
+                            continue
 
-        # Incremental PnP / Essential-matrix registration for remaining frames
-        for _ in range(n):
-            added = False
-            for idx in range(n):
-                if idx in poses_cv_w2c:
+                    # Else try Essential Matrix pose chaining (with homography fallback on portrait frames)
+                    min_chain_matches = 12 if is_portrait else 16
+                    nb_candidates: list[tuple[int, list[cv2.DMatch]]] = []
+                    for prev in list(p_w2c.keys()):
+                        key = (min(prev, idx), max(prev, idx))
+                        ms = matches_map.get(key)
+                        if ms and len(ms) >= min_chain_matches:
+                            nb_candidates.append((prev, ms))
+                    nb_candidates.sort(key=lambda item: len(item[1]), reverse=True)
+                    for best_nb, best_ms in nb_candidates if is_portrait else nb_candidates[:1]:
+                        if best_nb < idx:
+                            ok_e, r_rel, t_rel, pa, pb, km = _estimate_relative_pose(
+                                features[best_nb][0],
+                                features[idx][0],
+                                best_ms,
+                                k_mats[best_nb],
+                                k_mats[idx],
+                                allow_fallback=is_portrait,
+                            )
+                        else:
+                            ok_e, r_inv, t_inv, pb, pa, km = _estimate_relative_pose(
+                                features[idx][0],
+                                features[best_nb][0],
+                                best_ms,
+                                k_mats[idx],
+                                k_mats[best_nb],
+                                allow_fallback=is_portrait,
+                            )
+                            r_rel = r_inv.T
+                            t_rel = -r_rel @ t_inv
+                        if ok_e:
+                            p_rel = np.eye(4, dtype=np.float64)
+                            p_rel[0:3, 0:3] = r_rel
+                            p_rel[0:3, 3] = t_rel.ravel()
+                            p_w2c[idx] = p_rel @ p_w2c[best_nb]
+                            recovered += 1
+                            added = True
+                            _triangulate_with_neighbors(
+                                idx,
+                                p_w2c,
+                                matches_map,
+                                features,
+                                k_mats,
+                                frames,
+                                lm_map,
+                                pts_cv_list,
+                                col_list,
+                                pf_uv,
+                                pf_d,
+                            )
+                            break
+                if not added:
+                    break
+
+        return p_w2c, pts_cv_list, col_list, pf_uv, pf_d, lm_map, recovered
+
+    (
+        poses_cv_w2c,
+        all_pts_cv,
+        all_col,
+        per_frame_uv,
+        per_frame_d,
+        kp_to_3d,
+        sfm_recovered_count,
+    ) = _register_pose_graph(pair_matches)
+
+    used_all_pairs_fallback = False
+    already_all_pairs = is_portrait and n <= 10
+    if sfm_recovered_count < 0.5 * n and n <= 16 and not already_all_pairs:
+        used_all_pairs_fallback = True
+        min_match = 12 if is_portrait else 14
+        added_pairs = 0
+        for i in range(n):
+            for j in range(i + 1, n):
+                if (i, j) in pair_matches:
                     continue
-                # First try PnP against already-triangulated 3D landmarks
-                obj_pts = []
-                img_pts = []
-                for prev in list(poses_cv_w2c.keys()):
-                    key = (min(prev, idx), max(prev, idx))
-                    ms = pair_matches.get(key)
-                    if not ms:
-                        continue
-                    for m in ms:
-                        p_kp = m.queryIdx if prev < idx else m.trainIdx
-                        c_kp = m.trainIdx if prev < idx else m.queryIdx
-                        pt3 = kp_to_3d.get((prev, p_kp))
-                        if pt3 is not None:
-                            obj_pts.append(pt3)
-                            img_pts.append(features[idx][0][c_kp].pt)
-                if len(obj_pts) >= 12:
-                    obj_arr = np.asarray(obj_pts, dtype=np.float64)
-                    img_arr = np.asarray(img_pts, dtype=np.float64)
-                    ok_pnp, rvec, tvec, inl = cv2.solvePnPRansac(
-                        obj_arr,
-                        img_arr,
-                        k_mats[idx],
-                        None,
-                        reprojectionError=4.0,
-                        confidence=0.99,
-                        iterationsCount=120,
-                    )
-                    if ok_pnp and inl is not None and len(inl) >= 8:
-                        rmat, _ = cv2.Rodrigues(rvec)
-                        p_cur = np.eye(4, dtype=np.float64)
-                        p_cur[0:3, 0:3] = rmat
-                        p_cur[0:3, 3] = tvec.ravel()
-                        poses_cv_w2c[idx] = p_cur
-                        sfm_recovered_count += 1
-                        added = True
-                        # Triangulate new points with best neighbor
-                        _triangulate_with_neighbors(
-                            idx,
-                            poses_cv_w2c,
-                            pair_matches,
-                            features,
-                            k_mats,
-                            frames,
-                            kp_to_3d,
-                            all_pts_cv,
-                            all_col,
-                            per_frame_uv,
-                            per_frame_d,
-                        )
-                        continue
-
-                # Else try Essential Matrix pose chaining (with homography fallback on portrait frames)
-                min_chain_matches = 12 if is_portrait else 16
-                nb_candidates: list[tuple[int, list[cv2.DMatch]]] = []
-                for prev in list(poses_cv_w2c.keys()):
-                    key = (min(prev, idx), max(prev, idx))
-                    ms = pair_matches.get(key)
-                    if ms and len(ms) >= min_chain_matches:
-                        nb_candidates.append((prev, ms))
-                nb_candidates.sort(key=lambda item: len(item[1]), reverse=True)
-                for best_nb, best_ms in nb_candidates if is_portrait else nb_candidates[:1]:
-                    if best_nb < idx:
-                        ok_e, r_rel, t_rel, pa, pb, km = _estimate_relative_pose(
-                            features[best_nb][0],
-                            features[idx][0],
-                            best_ms,
-                            k_mats[best_nb],
-                            k_mats[idx],
-                            allow_fallback=is_portrait,
-                        )
-                    else:
-                        ok_e, r_inv, t_inv, pb, pa, km = _estimate_relative_pose(
-                            features[idx][0],
-                            features[best_nb][0],
-                            best_ms,
-                            k_mats[idx],
-                            k_mats[best_nb],
-                            allow_fallback=is_portrait,
-                        )
-                        r_rel = r_inv.T
-                        t_rel = -r_rel @ t_inv
-                    if ok_e:
-                        p_rel = np.eye(4, dtype=np.float64)
-                        p_rel[0:3, 0:3] = r_rel
-                        p_rel[0:3, 3] = t_rel.ravel()
-                        poses_cv_w2c[idx] = p_rel @ poses_cv_w2c[best_nb]
-                        sfm_recovered_count += 1
-                        added = True
-                        _triangulate_with_neighbors(
-                            idx,
-                            poses_cv_w2c,
-                            pair_matches,
-                            features,
-                            k_mats,
-                            frames,
-                            kp_to_3d,
-                            all_pts_cv,
-                            all_col,
-                            per_frame_uv,
-                            per_frame_d,
-                        )
-                        break
-            if not added:
-                break
+                if features[i][2] != features[j][2]:
+                    continue
+                matches = _match_descriptors(features[i][1], features[j][1], features[i][2], ratio=0.75)
+                if len(matches) >= min_match:
+                    pair_matches[(i, j)] = matches
+                    added_pairs += 1
+        if added_pairs > 0:
+            cand_res = _register_pose_graph(pair_matches)
+            old_pts_total = sum(arr.shape[0] for arr in all_pts_cv)
+            new_pts_total = sum(arr.shape[0] for arr in cand_res[1])
+            if cand_res[6] > sfm_recovered_count or (
+                cand_res[6] == sfm_recovered_count and new_pts_total > old_pts_total
+            ):
+                (
+                    poses_cv_w2c,
+                    all_pts_cv,
+                    all_col,
+                    per_frame_uv,
+                    per_frame_d,
+                    kp_to_3d,
+                    sfm_recovered_count,
+                ) = cand_res
 
     if stats is not None:
         stats["registered_frames"] = int(sfm_recovered_count)
         stats["total_frames"] = int(n)
         stats["used_relaxed_ratio"] = bool(used_relaxed_ratio)
+        stats["used_all_pairs_fallback"] = bool(used_all_pairs_fallback)
 
     ratio_note = "0.75/0.80 fallback" if used_relaxed_ratio else "0.75"
+    fallback_note = ", all-pairs fallback" if used_all_pairs_fallback else ""
     if sfm_recovered_count < n:
         warnings.append(
             f"RGB SfM ({method.upper()}) registered {sfm_recovered_count}/{n} frames via feature matching "
-            f"(Lowe ratio {ratio_note}); remaining views initialized along smooth camera ring."
+            f"(Lowe ratio {ratio_note}{fallback_note}); remaining views initialized along smooth camera ring."
         )
     else:
         warnings.append(
-            f"RGB-only SfM ({method.upper()}) recovered all {n}/{n} camera poses using Lowe ratio {ratio_note} + Essential/Homography RANSAC."
+            f"RGB-only SfM ({method.upper()}) recovered all {n}/{n} camera poses using Lowe ratio {ratio_note}{fallback_note} + Essential/Homography RANSAC."
         )
 
     # Convert registered OpenCV poses -> OpenGL camera-to-world poses

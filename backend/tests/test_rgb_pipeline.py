@@ -229,3 +229,30 @@ def test_low_light_clahe_and_floor_glare_trimmed_inpainting() -> None:
     assert float(hole_patch.std()) > 1.5, "Large filled floor region should have subtle organic variation"
 
 
+def test_rgbd_white_rug_preserves_bright_ring_median() -> None:
+    from app.pipeline.texture_pbr import _inpaint_holes
+
+    # Brown oak wood floor with a bright cream/white living room rug (lum ~ 232)
+    # and an occluded coffee-table hole entirely inside the white rug
+    h, w = 256, 256
+    rgb = np.full((h, w, 3), [132, 102, 74], dtype=np.uint8)
+    valid = np.ones((h, w), dtype=bool)
+    rgb[56:200, 56:200] = [234, 232, 228]  # white woven rug (~232 lum)
+    # Occluded footprint under coffee table inside the rug
+    valid[104:152, 104:152] = False
+    rgb[104:152, 104:152] = [0, 0, 0]
+
+    filled_rgbd = _inpaint_holes(rgb, valid, fallback_color=(168, 134, 96), is_floor=True, is_rgbd=True)
+    rug_hole = filled_rgbd[110:146, 110:146]
+    rug_hole_lum = 0.299 * rug_hole[..., 0] + 0.587 * rug_hole[..., 1] + 0.114 * rug_hole[..., 2]
+    assert float(np.median(rug_hole_lum)) > 220.0, (
+        f"White rug hole in LiDAR RGB-D mode was stamped with dark oak tone: lum={np.median(rug_hole_lum):.1f}"
+    )
+
+    # Confirm rgb_only still clamps bright holes > 220 back toward the global floor tone
+    filled_rgb = _inpaint_holes(rgb, valid, fallback_color=(168, 134, 96), is_floor=True, is_rgbd=False)
+    rgb_hole = filled_rgb[110:146, 110:146]
+    rgb_hole_lum = 0.299 * rgb_hole[..., 0] + 0.587 * rgb_hole[..., 1] + 0.114 * rgb_hole[..., 2]
+    assert float(np.median(rgb_hole_lum)) < 160.0, (
+        f"rgb_only glare clamp failed on bright >220 hole: lum={np.median(rgb_hole_lum):.1f}"
+    )

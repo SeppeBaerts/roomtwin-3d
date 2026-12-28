@@ -1131,11 +1131,15 @@ def _export_room_glb(scene: RoomScene, out_path: Path, measurements: dict[str, A
         if op.opening_type == "window":
             w_prims = []
             # Single-sided inward-facing daylight sky backing plane (named window_sky_* for mood tinting & cutaway)
+            # Tuck edges 1.5 cm wider and below sill top behind the solid casing/sill so zero wall sliver shows
             sky_push = 0.005
-            sp0 = np.array([cx - tx * (hw - 0.02) + nx * sky_push, cy - (hh - 0.02), cz - tz * (hw - 0.02) + nz * sky_push], dtype=np.float32)
-            sp1 = np.array([cx + tx * (hw - 0.02) + nx * sky_push, cy - (hh - 0.02), cz + tz * (hw - 0.02) + nz * sky_push], dtype=np.float32)
-            sp2 = np.array([cx + tx * (hw - 0.02) + nx * sky_push, cy + (hh - 0.02), cz + tz * (hw - 0.02) + nz * sky_push], dtype=np.float32)
-            sp3 = np.array([cx - tx * (hw - 0.02) + nx * sky_push, cy + (hh - 0.02), cz - tz * (hw - 0.02) + nz * sky_push], dtype=np.float32)
+            sky_hw = max(0.05, hw - 0.005)
+            sky_bot = cy - hh - 0.005
+            sky_top = cy + hh - 0.005
+            sp0 = np.array([cx - tx * sky_hw + nx * sky_push, sky_bot, cz - tz * sky_hw + nz * sky_push], dtype=np.float32)
+            sp1 = np.array([cx + tx * sky_hw + nx * sky_push, sky_bot, cz + tz * sky_hw + nz * sky_push], dtype=np.float32)
+            sp2 = np.array([cx + tx * sky_hw + nx * sky_push, sky_top, cz + tz * sky_hw + nz * sky_push], dtype=np.float32)
+            sp3 = np.array([cx - tx * sky_hw + nx * sky_push, sky_top, cz - tz * sky_hw + nz * sky_push], dtype=np.float32)
             s_pos = np.stack([sp0, sp1, sp2, sp3], axis=0)
             s_nrm = np.tile(np.asarray(op.inward_normal, dtype=np.float32)[None, :], (4, 1))
             s_uv = np.array([[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]], dtype=np.float32)
@@ -1262,8 +1266,20 @@ def _export_room_glb(scene: RoomScene, out_path: Path, measurements: dict[str, A
                 shape = getattr(part, "shape", "box")
                 part_center = (fcx + ox, fcy + oy, fcz + oz)
                 if shape == "pillow":
+                    p_size = part.size_xyz
+                    p_center = part_center
+                    p_bevel = 0.38
+                    p_bulge = 0.14
+                    if (furn.category == "bed" or furn.object_id.startswith("furniture_bed_")) and (
+                        p_size[1] < min(p_size[0], p_size[2])
+                    ):
+                        new_h = p_size[1] * 0.78
+                        p_center = (part_center[0], part_center[1] - (p_size[1] - new_h) * 0.5, part_center[2])
+                        p_size = (p_size[0] * 1.06, new_h, p_size[2] * 1.06)
+                        p_bevel = 0.44
+                        p_bulge = 0.22
                     p_pos, p_nrm, p_uv, p_idx = _make_beveled_box_geometry(
-                        part_center, part.size_xyz, bevel_frac=0.38, pillow_bulge=0.14, uv_scale_m=0.75
+                        p_center, p_size, bevel_frac=p_bevel, pillow_bulge=p_bulge, uv_scale_m=0.75
                     )
                 elif shape == "bevel":
                     bulge = 0.025 if kind == "fabric" else 0.0

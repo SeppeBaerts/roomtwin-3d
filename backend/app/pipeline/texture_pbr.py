@@ -106,13 +106,14 @@ def _inpaint_holes(
                 trimmed = ring_px[(ring_lum >= lo_cut) & (ring_lum <= hi_cut)]
                 hole_tone = np.median(trimmed if trimmed.size > 0 else ring_px, axis=0).astype(np.float32)
                 hole_lum = float(0.299 * hole_tone[0] + 0.587 * hole_tone[1] + 0.114 * hole_tone[2])
-                if is_large_hole:
-                    if hole_lum > min(215.0, global_lum + 18.0) or hole_lum > 220.0:
+                if not is_rgbd:
+                    if is_large_hole:
+                        if hole_lum > min(215.0, global_lum + 18.0) or hole_lum > 220.0:
+                            hole_tone = global_tone
+                        else:
+                            hole_tone = 0.75 * global_tone + 0.25 * hole_tone
+                    elif hole_lum > max(global_lum + 34.0, 220.0):
                         hole_tone = global_tone
-                    else:
-                        hole_tone = 0.75 * global_tone + 0.25 * hole_tone
-                elif hole_lum > max(global_lum + 34.0, 220.0):
-                    hole_tone = global_tone
             else:
                 hole_tone = global_tone
             local_tone_map[y0:y1, x0:x1][sub_hole > 0] = hole_tone
