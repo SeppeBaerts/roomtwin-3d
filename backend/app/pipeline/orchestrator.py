@@ -224,7 +224,11 @@ def run_reconstruction_pipeline(
         report("estimating_poses", 25.0)
         saved_depths = [f.depth_m.copy() if f.depth_m is not None else None for f in frames]
         saved_confs = [f.confidence.copy() if f.confidence is not None else None for f in frames]
-        _, _, sfm_scale, sfm_warnings = reconstruct_rgb_only(frames, scale_reference_m=scale_reference_m)
+        sfm_stats: dict[str, Any] = {}
+        _, _, sfm_scale, sfm_warnings = reconstruct_rgb_only(
+            frames, scale_reference_m=scale_reference_m, stats=sfm_stats
+        )
+        sfm_registered_frames: int | None = sfm_stats.get("registered_frames")
         # Align SfM pose translations to observed metric depth median ratio
         depth_ratios: list[float] = []
         for f, orig_d in zip(frames, saved_depths):
@@ -262,9 +266,11 @@ def run_reconstruction_pipeline(
     else:
         t0 = time.perf_counter()
         report("estimating_poses", 25.0)
+        sfm_stats = {}
         cloud, scale_calibrated, scale_factor, sfm_warnings = reconstruct_rgb_only(
-            frames, scale_reference_m=scale_reference_m
+            frames, scale_reference_m=scale_reference_m, stats=sfm_stats
         )
+        sfm_registered_frames = sfm_stats.get("registered_frames")
         warnings.extend(sfm_warnings)
         elapsed = round((time.perf_counter() - t0) * 1000.0, 2)
         timings_ms["estimating_poses"] = round(elapsed * 0.62, 2)
@@ -275,7 +281,10 @@ def run_reconstruction_pipeline(
     t0 = time.perf_counter()
     report("extracting_planes", 62.0)
     floor_poly, ceiling_height_m, walls, openings, furniture, mean_res_cm = extract_room_architecture(
-        cloud, frames, is_rgbd=is_rgbd
+        cloud,
+        frames,
+        is_rgbd=is_rgbd,
+        sfm_registered_frames=sfm_registered_frames if not is_rgbd else None,
     )
     timings_ms["extracting_planes"] = round((time.perf_counter() - t0) * 1000.0, 2)
 

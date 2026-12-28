@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
-from typing import Sequence
+from typing import Any, Sequence
 
 import cv2
 import numpy as np
@@ -49,8 +49,12 @@ def estimate_intrinsics_from_exif(image_path: Path | None, width: int, height: i
             fx = None
 
     if fx is None or not math.isfinite(fx) or fx < 0.35 * max(width, height) or fx > 2.2 * max(width, height):
-        # Standard indoor wide-angle prior (~69 deg horizontal FOV)
-        fx = 0.72 * float(max(width, height))
+        if height > width:
+            # Portrait smartphone wide-angle prior (~68 deg diagonal FOV equivalent)
+            fx = 0.85 * math.hypot(float(width), float(height)) * 0.65
+        else:
+            # Standard indoor wide-angle prior (~69 deg horizontal FOV)
+            fx = 0.72 * float(max(width, height))
 
     return CameraIntrinsics(
         width=width,
@@ -168,52 +172,102 @@ def _estimate_relative_pose(
     matches: list[cv2.DMatch],
     k_a: np.ndarray,
     k_b: np.ndarray,
+    *,
+    allow_fallback: bool = False,
 ) -> tuple[bool, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Recover relative (R, t) mapping camera A -> camera B in OpenCV coords."""
-    if len(matches) < 16:
+    """Recover relative (R, t) mapping camera A -> camera B in OpenCV coords with optional fallback."""
+    min_needed = 12 if allow_fallback else 16
+    if len(matches) < min_needed:
         return False, np.eye(3), np.zeros((3, 1)), np.zeros((0, 2)), np.zeros((0, 2)), np.zeros(0, dtype=bool)
 
     pts_a = np.float64([kps_a[m.queryIdx].pt for m in matches])
     pts_b = np.float64([kps_b[m.trainIdx].pt for m in matches])
+    same_k = bool(np.allclose(k_a, k_b))
 
-    if np.allclose(k_a, k_b):
-        e_mat, mask = cv2.findEssentialMat(
-            pts_a,
-            pts_b,
-            cameraMatrix=k_a,
-            method=cv2.RANSAC,
-            prob=0.999,
-            threshold=1.5,
-        )
-    else:
-        # Normalize points to unit focal plane when intrinsics differ across frames
+    if not same_k:
         norm_a = np.column_stack([(pts_a[:, 0] - k_a[0, 2]) / k_a[0, 0], (pts_a[:, 1] - k_a[1, 2]) / k_a[1, 1]])
         norm_b = np.column_stack([(pts_b[:, 0] - k_b[0, 2]) / k_b[0, 0], (pts_b[:, 1] - k_b[1, 2]) / k_b[1, 1]])
-        e_mat, mask = cv2.findEssentialMat(
-            norm_a,
-            norm_b,
-            focal=1.0,
-            pp=(0.0, 0.0),
-            method=cv2.RANSAC,
-            prob=0.999,
-            threshold=1.5 / max(k_a[0, 0], 100.0),
-        )
-
-    if e_mat is None or mask is None or e_mat.shape != (3, 3):
-        return False, np.eye(3), np.zeros((3, 1)), np.zeros((0, 2)), np.zeros((0, 2)), np.zeros(0, dtype=bool)
-
-    if np.allclose(k_a, k_b):
-        inliers_cnt, r_mat, t_vec, mask_pose = cv2.recoverPose(e_mat, pts_a, pts_b, k_a, mask=mask)
     else:
-        norm_a = np.column_stack([(pts_a[:, 0] - k_a[0, 2]) / k_a[0, 0], (pts_a[:, 1] - k_a[1, 2]) / k_a[1, 1]])
-        norm_b = np.column_stack([(pts_b[:, 0] - k_b[0, 2]) / k_b[0, 0], (pts_b[:, 1] - k_b[1, 2]) / k_b[1, 1]])
-        inliers_cnt, r_mat, t_vec, mask_pose = cv2.recoverPose(e_mat, norm_a, norm_b, focal=1.0, pp=(0.0, 0.0), mask=mask)
+        norm_a = pts_a
+        norm_b = pts_b
 
-    if inliers_cnt < 12 or not np.all(np.isfinite(r_mat)) or not np.all(np.isfinite(t_vec)):
-        return False, np.eye(3), np.zeros((3, 1)), np.zeros((0, 2)), np.zeros((0, 2)), np.zeros(0, dtype=bool)
+    passes = ((1.5, 0.999, 12), (2.8, 0.995, 9)) if allow_fallback else ((1.5, 0.999, 12),)
+    for thresh_px, prob, min_inliers in passes:
+        if same_k:
+            e_mat, mask = cv2.findEssentialMat(
+                pts_a,
+                pts_b,
+                cameraMatrix=k_a,
+                method=cv2.RANSAC,
+                prob=prob,
+                threshold=thresh_px,
+            )
+            if e_mat is None or mask is None or e_mat.shape != (3, 3):
+                continue
+            inliers_cnt, r_mat, t_vec, mask_pose = cv2.recoverPose(e_mat, pts_a, pts_b, k_a, mask=mask)
+        else:
+            e_mat, mask = cv2.findEssentialMat(
+                norm_a,
+                norm_b,
+                focal=1.0,
+                pp=(0.0, 0.0),
+                method=cv2.RANSAC,
+                prob=prob,
+                threshold=thresh_px / max(k_a[0, 0], 100.0),
+            )
+            if e_mat is None or mask is None or e_mat.shape != (3, 3):
+                continue
+            inliers_cnt, r_mat, t_vec, mask_pose = cv2.recoverPose(
+                e_mat, norm_a, norm_b, focal=1.0, pp=(0.0, 0.0), mask=mask
+            )
 
-    keep = mask_pose.ravel() > 0
-    return True, r_mat.astype(np.float64), t_vec.astype(np.float64), pts_a[keep], pts_b[keep], keep
+        if inliers_cnt >= min_inliers and np.all(np.isfinite(r_mat)) and np.all(np.isfinite(t_vec)):
+            keep = mask_pose.ravel() > 0
+            if int(np.count_nonzero(keep)) >= min_inliers:
+                return True, r_mat.astype(np.float64), t_vec.astype(np.float64), pts_a[keep], pts_b[keep], keep
+
+    # Homography decomposition fallback ONLY when explicitly enabled (portrait / sparse captures)
+    if allow_fallback and same_k and len(matches) >= 12:
+        h_mat, h_mask = cv2.findHomography(pts_a, pts_b, cv2.RANSAC, 3.0)
+        if h_mat is not None and h_mask is not None and int(np.count_nonzero(h_mask)) >= 10:
+            try:
+                num_sol, rs, ts, _ = cv2.decomposeHomographyMat(h_mat, k_a)
+            except cv2.error:
+                num_sol, rs, ts = 0, [], []
+            h_keep = h_mask.ravel() > 0
+            pa_h = pts_a[h_keep]
+            pb_h = pts_b[h_keep]
+            p_i = np.eye(4, dtype=np.float64)
+            best_cnt = 0
+            best_rt: tuple[np.ndarray, np.ndarray] | None = None
+            for si in range(num_sol):
+                r_c = rs[si]
+                t_c = ts[si]
+                if not np.all(np.isfinite(r_c)) or not np.all(np.isfinite(t_c)):
+                    continue
+                t_norm = float(np.linalg.norm(t_c))
+                if t_norm < 1e-6:
+                    continue
+                t_unit = t_c / t_norm
+                p_j = np.eye(4, dtype=np.float64)
+                p_j[0:3, 0:3] = r_c
+                p_j[0:3, 3] = t_unit.ravel()
+                _, tri_mask = _triangulate_inliers(k_a, k_b, pa_h, pb_h, p_i, p_j)
+                cnt = int(np.count_nonzero(tri_mask))
+                if cnt > best_cnt:
+                    best_cnt = cnt
+                    best_rt = (r_c, t_unit)
+            if best_rt is not None and best_cnt >= 8:
+                return (
+                    True,
+                    best_rt[0].astype(np.float64),
+                    best_rt[1].astype(np.float64),
+                    pa_h,
+                    pb_h,
+                    h_keep,
+                )
+
+    return False, np.eye(3), np.zeros((3, 1)), np.zeros((0, 2)), np.zeros((0, 2)), np.zeros(0, dtype=bool)
 
 
 def _densify_frame_depth_from_sparse(
@@ -296,6 +350,7 @@ def _align_world_up_and_center(
 def reconstruct_rgb_only(
     frames: Sequence[LoadedFrame],
     scale_reference_m: float | None = None,
+    stats: dict[str, Any] | None = None,
 ) -> tuple[FusedPointCloud, bool, float, list[str]]:
     """Run Branch B RGB-only SfM + dense stereo approximation + scale calibration.
 
@@ -321,28 +376,40 @@ def reconstruct_rgb_only(
         k_mats.append(_intrinsics_matrix(f.intrinsics))
 
     method = features[0][2]
-    # Pairwise matching (sequential + skip-1 + loop closure pairs)
+    is_portrait = any(f.rgb.shape[0] > f.rgb.shape[1] for f in frames)
+    # Pairwise matching: full graph for portrait/compact captures, sequential ring otherwise
     pair_matches: dict[tuple[int, int], list[cv2.DMatch]] = {}
+    used_relaxed_ratio = False
     for i in range(n):
-        candidates = set()
-        for step in (1, 2, 3):
-            candidates.add((i + step) % n)
-        for j in sorted(candidates):
-            if j <= i:
+        if is_portrait and n <= 10:
+            candidates = range(i + 1, n)
+        else:
+            cand_set = set()
+            for step in (1, 2, 3):
+                cand_set.add((i + step) % n)
+            candidates = sorted(cand_set)
+        for j in candidates:
+            if j <= i or (i, j) in pair_matches:
                 continue
             if features[i][2] != features[j][2]:
                 continue
             matches = _match_descriptors(features[i][1], features[j][1], features[i][2], ratio=0.75)
-            if len(matches) >= 14:
+            if is_portrait and len(matches) < 18:
+                relaxed = _match_descriptors(features[i][1], features[j][1], features[i][2], ratio=0.80)
+                if len(relaxed) > len(matches):
+                    matches = relaxed
+                    used_relaxed_ratio = True
+            min_match = 12 if is_portrait else 14
+            if len(matches) >= min_match:
                 pair_matches[(i, j)] = matches
 
     # Choose best seed pair with strong inlier count & parallax
     best_pair: tuple[int, int] | None = None
     best_score = 0
     best_pose_res = None
-    for (i, j), matches in sorted(pair_matches.items(), key=lambda kv: len(kv[1]), reverse=True)[:10]:
+    for (i, j), matches in sorted(pair_matches.items(), key=lambda kv: len(kv[1]), reverse=True)[:12]:
         ok, r_mat, t_vec, pts_a, pts_b, keep = _estimate_relative_pose(
-            features[i][0], features[j][0], matches, k_mats[i], k_mats[j]
+            features[i][0], features[j][0], matches, k_mats[i], k_mats[j], allow_fallback=is_portrait
         )
         if not ok:
             continue
@@ -447,23 +514,33 @@ def reconstruct_rgb_only(
                         )
                         continue
 
-                # Else try Essential Matrix pose chaining against any registered neighbor
-                best_nb = None
-                best_ms: list[cv2.DMatch] = []
+                # Else try Essential Matrix pose chaining (with homography fallback on portrait frames)
+                min_chain_matches = 12 if is_portrait else 16
+                nb_candidates: list[tuple[int, list[cv2.DMatch]]] = []
                 for prev in list(poses_cv_w2c.keys()):
                     key = (min(prev, idx), max(prev, idx))
                     ms = pair_matches.get(key)
-                    if ms and len(ms) > len(best_ms):
-                        best_nb = prev
-                        best_ms = ms
-                if best_nb is not None and len(best_ms) >= 16:
+                    if ms and len(ms) >= min_chain_matches:
+                        nb_candidates.append((prev, ms))
+                nb_candidates.sort(key=lambda item: len(item[1]), reverse=True)
+                for best_nb, best_ms in nb_candidates if is_portrait else nb_candidates[:1]:
                     if best_nb < idx:
                         ok_e, r_rel, t_rel, pa, pb, km = _estimate_relative_pose(
-                            features[best_nb][0], features[idx][0], best_ms, k_mats[best_nb], k_mats[idx]
+                            features[best_nb][0],
+                            features[idx][0],
+                            best_ms,
+                            k_mats[best_nb],
+                            k_mats[idx],
+                            allow_fallback=is_portrait,
                         )
                     else:
                         ok_e, r_inv, t_inv, pb, pa, km = _estimate_relative_pose(
-                            features[idx][0], features[best_nb][0], best_ms, k_mats[idx], k_mats[best_nb]
+                            features[idx][0],
+                            features[best_nb][0],
+                            best_ms,
+                            k_mats[idx],
+                            k_mats[best_nb],
+                            allow_fallback=is_portrait,
                         )
                         r_rel = r_inv.T
                         t_rel = -r_rel @ t_inv
@@ -487,17 +564,24 @@ def reconstruct_rgb_only(
                             per_frame_uv,
                             per_frame_d,
                         )
+                        break
             if not added:
                 break
 
+    if stats is not None:
+        stats["registered_frames"] = int(sfm_recovered_count)
+        stats["total_frames"] = int(n)
+        stats["used_relaxed_ratio"] = bool(used_relaxed_ratio)
+
+    ratio_note = "0.75/0.80 fallback" if used_relaxed_ratio else "0.75"
     if sfm_recovered_count < n:
         warnings.append(
-            f"RGB SfM ({method.upper()}) registered {sfm_recovered_count}/{n} frames via feature matching; "
-            "remaining views initialized along smooth camera ring."
+            f"RGB SfM ({method.upper()}) registered {sfm_recovered_count}/{n} frames via feature matching "
+            f"(Lowe ratio {ratio_note}); remaining views initialized along smooth camera ring."
         )
     else:
         warnings.append(
-            f"RGB-only SfM ({method.upper()}) recovered all {n}/{n} camera poses using Lowe ratio 0.75 + Essential Matrix RANSAC."
+            f"RGB-only SfM ({method.upper()}) recovered all {n}/{n} camera poses using Lowe ratio {ratio_note} + Essential/Homography RANSAC."
         )
 
     # Convert registered OpenCV poses -> OpenGL camera-to-world poses
@@ -678,6 +762,28 @@ def reconstruct_rgb_only(
                 if f.depth_m is not None:
                     f.depth_m = (f.depth_m * corr).astype(np.float32)
             scale_factor *= corr
+
+        # Guard against collapsed portrait RGB-only footprints where span_y / span_xz is unrealistically tall
+        cp = cleaned.points.astype(np.float64)
+        span_y_f = max(float(np.percentile(cp[:, 1], 96) - np.percentile(cp[:, 1], 4)), 0.5)
+        span_x_f = max(float(np.percentile(cp[:, 0], 96) - np.percentile(cp[:, 0], 4)), 0.4)
+        span_z_f = max(float(np.percentile(cp[:, 2], 96) - np.percentile(cp[:, 2], 4)), 0.4)
+        span_xz_max_f = max(span_x_f, span_z_f)
+        if span_y_f / span_xz_max_f > 0.92:
+            # Uniformly expand XZ so the room maintains sane indoor proportions (target height/max_span <= 0.78)
+            xz_boost = float(np.clip((span_y_f / 0.78) / span_xz_max_f, 1.0, 2.4))
+            cx_m = float(np.median(cp[:, 0]))
+            cz_m = float(np.median(cp[:, 2]))
+            cp[:, 0] = (cp[:, 0] - cx_m) * xz_boost + cx_m
+            cp[:, 2] = (cp[:, 2] - cz_m) * xz_boost + cz_m
+            cleaned.points = cp.astype(np.float32)
+            for f in frames:
+                f.pose_c2w[0, 3] = (f.pose_c2w[0, 3] - cx_m) * xz_boost + cx_m
+                f.pose_c2w[2, 3] = (f.pose_c2w[2, 3] - cz_m) * xz_boost + cz_m
+            warnings.append(
+                f"Clamped narrow RGB-only horizontal aspect ratio (span_y/span_xz={span_y_f / span_xz_max_f:.2f}) "
+                f"with {xz_boost:.2f}x XZ expansion to prevent footprint collapse."
+            )
 
     return cleaned, scale_calibrated, round(float(scale_factor), 5), warnings
 
