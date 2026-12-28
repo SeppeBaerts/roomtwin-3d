@@ -35,8 +35,9 @@ def _inpaint_holes(
     valid_mask: np.ndarray,
     fallback_color: tuple[int, int, int],
     is_floor: bool = False,
+    is_rgbd: bool = True,
 ) -> np.ndarray:
-    """Fill unobserved texels cleanly using per-hole local boundary-ring median on floors."""
+    """Fill unobserved texels cleanly using glare-trimmed interior floor medians and subtle organic variation."""
     if np.all(valid_mask):
         return rgb
     if not np.any(valid_mask):
@@ -48,18 +49,36 @@ def _inpaint_holes(
 
     if is_floor:
         h, w = valid_mask.shape
-        valid_px = rgb[valid_mask].astype(np.float32)
+        # Prefer interior observed floor pixels (exclude 2% wall/window border margin when sufficiently populated)
+        by = max(1, int(h * 0.02))
+        bx = max(1, int(w * 0.02))
+        interior_mask = valid_mask.copy()
+        if h > 2 * by and w > 2 * bx:
+            interior_mask[:by, :] = False
+            interior_mask[h - by :, :] = False
+            interior_mask[:, :bx] = False
+            interior_mask[:, w - bx :] = False
+        tone_mask = interior_mask if int(np.count_nonzero(interior_mask)) >= 64 else valid_mask
+
+        valid_px = rgb[tone_mask].astype(np.float32)
         lum_all = 0.299 * valid_px[:, 0] + 0.587 * valid_px[:, 1] + 0.114 * valid_px[:, 2]
-        p20, p82 = float(np.percentile(lum_all, 20)), float(np.percentile(lum_all, 82))
-        mid = valid_px[(lum_all >= p20) & (lum_all <= p82)]
+        # Strictly exclude top 15% brightest specular/window glare pixels and bottom 15% deepest shadows
+        p15, p85 = float(np.percentile(lum_all, 15)), float(np.percentile(lum_all, 85))
+        mid = valid_px[(lum_all >= p15) & (lum_all <= p85)]
         global_tone = np.median(mid if mid.size > 0 else valid_px, axis=0).astype(np.float32)
+        global_lum = float(0.299 * global_tone[0] + 0.587 * global_tone[1] + 0.114 * global_tone[2])
+        if (not is_rgbd) and global_lum > 215.0:
+            global_tone = np.asarray(fallback_color, dtype=np.float32)
+            global_lum = float(0.299 * global_tone[0] + 0.587 * global_tone[1] + 0.114 * global_tone[2])
 
         hole_bool = ~valid_mask
         labeled, n_holes = ndimage.label(hole_bool)
         slices = ndimage.find_objects(labeled)
         local_tone_map = np.broadcast_to(global_tone[None, None, :], (h, w, 3)).copy()
+        large_hole_mask = np.zeros((h, w), dtype=bool)
         ring_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (17, 17))
         pad = 14
+        total_px = max(float(h * w), 1.0)
 
         for cid in range(1, n_holes + 1):
             sl = slices[cid - 1]
@@ -70,19 +89,55 @@ def _inpaint_holes(
             x0 = max(0, sl[1].start - pad)
             x1 = min(w, sl[1].stop + pad)
             sub_hole = (labeled[y0:y1, x0:x1] == cid).astype(np.uint8)
+            hole_area_frac = float(np.count_nonzero(sub_hole)) / total_px
+            is_large_hole = hole_area_frac >= 0.04
+            if hole_area_frac >= 0.02:
+                large_hole_mask[y0:y1, x0:x1] |= sub_hole > 0
+
             sub_valid = valid_mask[y0:y1, x0:x1]
             dilated = cv2.dilate(sub_hole, ring_kernel, iterations=1) > 0
             ring = dilated & sub_valid
             if np.count_nonzero(ring) >= 8:
                 ring_px = rgb[y0:y1, x0:x1][ring].astype(np.float32)
                 ring_lum = 0.299 * ring_px[:, 0] + 0.587 * ring_px[:, 1] + 0.114 * ring_px[:, 2]
-                # Exclude darkest 25% of rim pixels so furniture contact shadows don't darken the fill
-                lum_cut = float(np.percentile(ring_lum, 25))
-                bright_ring = ring_px[ring_lum >= lum_cut]
-                hole_tone = np.median(bright_ring if bright_ring.size > 0 else ring_px, axis=0).astype(np.float32)
+                # Exclude darkest 20% contact shadows AND top 15% brightest glare/window border bleed
+                lo_cut = float(np.percentile(ring_lum, 20))
+                hi_cut = float(np.percentile(ring_lum, 85))
+                trimmed = ring_px[(ring_lum >= lo_cut) & (ring_lum <= hi_cut)]
+                hole_tone = np.median(trimmed if trimmed.size > 0 else ring_px, axis=0).astype(np.float32)
+                hole_lum = float(0.299 * hole_tone[0] + 0.587 * hole_tone[1] + 0.114 * hole_tone[2])
+                if is_large_hole:
+                    if hole_lum > min(215.0, global_lum + 18.0) or hole_lum > 220.0:
+                        hole_tone = global_tone
+                    else:
+                        hole_tone = 0.75 * global_tone + 0.25 * hole_tone
+                elif hole_lum > max(global_lum + 34.0, 220.0):
+                    hole_tone = global_tone
             else:
                 hole_tone = global_tone
             local_tone_map[y0:y1, x0:x1][sub_hole > 0] = hole_tone
+
+        # Subtle organic wood/floor variation inside large unobserved floor regions (no flat plastic triangle)
+        if np.any(large_hole_mask):
+            rng = np.random.default_rng(7919)
+            gh_c, gw_c = max(8, h // 32), max(8, w // 32)
+            coarse = cv2.resize(
+                rng.normal(0.0, 1.0, (gh_c, gw_c)).astype(np.float32),
+                (w, h),
+                interpolation=cv2.INTER_CUBIC,
+            )
+            gh_g, gw_g = max(12, h // 6), max(8, w // 48)
+            grain = cv2.resize(
+                rng.normal(0.0, 1.0, (gh_g, gw_g)).astype(np.float32),
+                (w, h),
+                interpolation=cv2.INTER_LINEAR,
+            )
+            var_field = np.clip(0.55 * coarse + 0.45 * grain, -2.0, 2.0) * 5.0
+            local_tone_map[large_hole_mask] = np.clip(
+                local_tone_map[large_hole_mask] + var_field[large_hole_mask, None],
+                0.0,
+                255.0,
+            )
 
         hole_mask = hole_bool.astype(np.uint8)
         dist = cv2.distanceTransform(hole_mask, cv2.DIST_L2, 3)
@@ -98,7 +153,7 @@ def _inpaint_holes(
             )
             filled = inpainted.astype(np.float32)
 
-        # Softly blend interior of each hole toward its own local boundary-ring tone
+        # Softly blend interior of each hole toward its glare-trimmed warm floor tone + organic variation
         alpha = np.clip((dist - 2.0) / 10.0, 0.0, 1.0)[..., None]
         filled = np.where(hole_bool[..., None], filled * (1.0 - alpha) + local_tone_map * alpha, filled)
         return np.clip(np.rint(filled), 0, 255).astype(np.uint8)
@@ -235,7 +290,7 @@ def _project_and_bake_grid(
     # 65% cosine-weighted multi-view blend + 35% sharpest best view for crisp detail
     blended[valid] = 0.65 * (accum_rgb[valid] / accum_w[valid, None]) + 0.35 * best_rgb[valid]
     rgb_u8 = np.clip(np.rint(blended), 0, 255).astype(np.uint8).reshape(h, w, 3)
-    rgb_clean = _inpaint_holes(rgb_u8, valid.reshape(h, w), fallback_rgb, is_floor=is_floor)
+    rgb_clean = _inpaint_holes(rgb_u8, valid.reshape(h, w), fallback_rgb, is_floor=is_floor, is_rgbd=is_rgbd)
     if apply_sharpen and coverage_pct >= 15.0:
         rgb_clean = _apply_gentle_unsharp(rgb_clean, amount=0.16)
     return rgb_clean, round(coverage_pct, 2)

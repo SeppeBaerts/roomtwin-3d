@@ -124,3 +124,95 @@ def test_bogus_furniture_oversized_and_sliver_rejection() -> None:
     )
     assert _detect_furniture_clusters(sliver_cloud, poly, walls, ceil_h, is_rgbd=True) == []
 
+    # 3. Exact tilted-sunroom corner sliver [0.369, 2.469, 0.463] with 3.0 m ceiling must also be rejected
+    sun_sliver_pts = np.column_stack([
+        rng.uniform(2.13, 2.499, size=600),
+        rng.uniform(0.08, 2.549, size=600),
+        rng.uniform(-0.34, 0.123, size=600),
+    ]).astype(np.float32)
+    sun_sliver_cloud = FusedPointCloud(
+        points=sun_sliver_pts,
+        normals=np.tile(np.array([[-1.0, 0.0, 0.0]], dtype=np.float32), (sun_sliver_pts.shape[0], 1)),
+        colors=np.full((sun_sliver_pts.shape[0], 3), 170, dtype=np.uint8),
+    )
+    assert _detect_furniture_clusters(sun_sliver_cloud, poly, walls, 3.0, is_rgbd=True) == []
+
+    # 4. Real Tall Appliance / Fridge (0.75 x 1.85 x 0.70 m) must NOT be rejected
+    fridge_pts = np.column_stack([
+        rng.uniform(-0.35, 0.40, size=900),
+        rng.uniform(0.08, 1.93, size=900),
+        rng.uniform(-1.85, -1.15, size=900),
+    ]).astype(np.float32)
+    fridge_cloud = FusedPointCloud(
+        points=fridge_pts,
+        normals=np.tile(np.array([[0.0, 0.0, 1.0]], dtype=np.float32), (fridge_pts.shape[0], 1)),
+        colors=np.full((fridge_pts.shape[0], 3), 150, dtype=np.uint8),
+    )
+    assert len(_detect_furniture_clusters(fridge_cloud, poly, walls, ceil_h, is_rgbd=True)) == 1
+
+    # 5. rgb_only <75% registered pose ratio gate blocks hallucinated furniture clouds
+    assert (
+        _detect_furniture_clusters(
+            fridge_cloud, poly, walls, ceil_h, is_rgbd=False, sfm_registered_frames=6, total_frames=12
+        )
+        == []
+    )
+
+
+def test_dim_hallway_opening_detection_and_table_vs_sofa() -> None:
+    import numpy as np
+
+    from app.pipeline.plane_extraction import (
+        _classify_furniture,
+        _detect_openings_on_walls,
+        build_walls_from_polygon,
+    )
+    from app.pipeline.types import CameraIntrinsics, LoadedFrame
+
+    # 1. Under-table void ratio separates Dining Table from Sofa cleanly
+    assert _classify_furniture((1.85, 0.76, 0.92), 0.8, 0.0, low_ratio=0.08, top_ratio=0.88)[0] == "dining_table"
+    assert _classify_furniture((1.85, 0.82, 0.90), 0.8, 0.0, low_ratio=0.12)[0] == "dining_table"
+    assert _classify_furniture((1.85, 0.84, 0.88), 0.5, 0.0, low_ratio=0.42, top_ratio=0.25)[0] == "sofa"
+    assert _classify_furniture((2.43, 0.84, 0.98), 0.2, 0.0, low_ratio=0.259, top_ratio=0.289)[0] == "sofa"
+    assert _classify_furniture((1.72, 0.78, 0.88), 0.4, 0.0, low_ratio=0.38, top_ratio=0.22)[0] == "sofa"
+
+    # 2. Exposure-adaptive opening detection finds window & door in a dim hallway (avg RGB ~65/255)
+    poly = [(-3.2, -1.15), (3.2, -1.15), (3.2, 1.15), (-3.2, 1.15)]
+    walls = build_walls_from_polygon(poly, 2.30)
+    # Build two dim camera views facing north wall (z=-1.15) with dim cool window and south wall (z=+1.15) with dim warm door
+    w_img, h_img = 320, 240
+    fx = fy = 220.0
+    intr = CameraIntrinsics(width=w_img, height=h_img, fx=fx, fy=fy, cx=w_img * 0.5, cy=h_img * 0.5)
+
+    def _make_pose(eye: tuple[float, float, float], target: tuple[float, float, float]) -> np.ndarray:
+        e = np.asarray(eye, dtype=np.float64)
+        t = np.asarray(target, dtype=np.float64)
+        fwd = t - e
+        fwd /= np.linalg.norm(fwd)
+        right = np.cross(fwd, np.array([0.0, 1.0, 0.0]))
+        right /= np.linalg.norm(right)
+        up = np.cross(right, fwd)
+        c2w = np.eye(4, dtype=np.float64)
+        c2w[0:3, 0] = right
+        c2w[0:3, 1] = up
+        c2w[0:3, 2] = -fwd
+        c2w[0:3, 3] = e
+        return c2w
+
+    # Wall 0 (z=-1.15): dim plaster [68, 63, 56] with dim cool-daylight window [74, 88, 108]
+    img_win = np.full((h_img, w_img, 3), [68, 63, 56], dtype=np.uint8)
+    img_win[38:142, 95:225] = [74, 88, 108]
+    # Wall 2 (z=+1.15): dim plaster [68, 63, 56] with dim warm-wood door [44, 30, 21] reaching floor
+    img_door = np.full((h_img, w_img, 3), [68, 63, 56], dtype=np.uint8)
+    img_door[35:238, 122:198] = [44, 30, 21]
+
+    frames = [
+        LoadedFrame("f_win", img_win, intr, _make_pose((0.0, 1.15, 0.95), (0.0, 1.15, -1.15))),
+        LoadedFrame("f_door", img_door, intr, _make_pose((0.0, 1.15, -0.95), (0.0, 1.15, 1.15))),
+    ]
+    ops = _detect_openings_on_walls(walls, frames, ceiling_height_m=2.30, is_rgbd=True)
+    op_types = {op.opening_type for op in ops}
+    assert len(ops) >= 1, f"Expected >= 1 opening in dim hallway, got {ops}"
+    assert op_types == {"window", "door"}, f"Expected both dim window and dim door, got {op_types}"
+
+

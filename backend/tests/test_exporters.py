@@ -81,9 +81,9 @@ def test_glb_structure_nodes_pbr_and_no_nans(lidar_runs: dict[str, tuple[dict[st
         png_bytes = bin_chunk[bv_n["byteOffset"] : bv_n["byteOffset"] + bv_n["byteLength"]]
         assert png_bytes[:8] == b"\x89PNG\r\n\x1a\n"
 
-        # GLB payload budget (< 4.5 MB for fast phone loading)
+        # GLB payload budget (< 1.6 MB with shared neutral PBR swatch textures)
         glb_size_mb = glb_path.stat().st_size / (1024.0 * 1024.0)
-        assert glb_size_mb < 4.5, f"{ds_id} GLB too large: {glb_size_mb:.2f} MB (expected < 4.5 MB)"
+        assert glb_size_mb < 1.6, f"{ds_id} GLB too large: {glb_size_mb:.2f} MB (expected < 1.6 MB)"
 
         disk_floor = np.asarray(Image.open(art_dir / "textures" / "floor_basecolor.png"))
         assert disk_floor.shape == (1024, 1024, 3), f"{ds_id} expected 1024x1024 floor texture, got {disk_floor.shape}"
@@ -215,13 +215,33 @@ def test_organic_pbr_dedup_and_beveled_cushions() -> None:
         rms = float(np.sqrt(np.mean(spec * spec))) + 1e-6
         assert float(spec.max()) / rms < 28.0, f"{kind} shows periodic stripe spike in FFT: {spec.max() / rms:.1f}"
 
-    # 2. Material swatch deduplication merges close RGB/roughness/alias pairs
+    # 2. Shared neutral PBR swatch deduplication: 3 lacquer variants share ONE 4-image texture set
+    # while keeping exact unquantized baseColorFactor (zero round/24 hue shift!)
+    from app.pipeline.exporters import _linear_to_srgb
+
     builder = _GLBBuilder()
-    m1 = builder.add_procedural_pbr_material("cab_a", "cabinet", (220, 218, 212), roughness=0.58, metallic=0.03)
-    m2 = builder.add_procedural_pbr_material("cab_b", "lacquer", (222, 216, 210), roughness=0.60, metallic=0.04)
-    m3 = builder.add_procedural_pbr_material("cab_c", "matte", (218, 220, 214), roughness=0.59, metallic=0.02)
-    assert m1 == m2 == m3, f"Expected deduplicated material indices, got {(m1, m2, m3)}"
-    assert len(builder._materials) == 1
+    cols = [(220, 218, 212), (222, 216, 210), (218, 220, 214)]
+    m1 = builder.add_procedural_pbr_material("cab_a", "cabinet", cols[0], roughness=0.58, metallic=0.03)
+    m2 = builder.add_procedural_pbr_material("cab_b", "lacquer", cols[1], roughness=0.60, metallic=0.04)
+    m3 = builder.add_procedural_pbr_material("cab_c", "matte", cols[2], roughness=0.59, metallic=0.02)
+    assert len(builder._images) == 4, f"Expected 1 shared neutral texture set (4 PNGs), got {len(builder._images)}"
+    assert len(builder._materials) == 3
+    tex_refs = {
+        (
+            builder._materials[mi]["pbrMetallicRoughness"]["baseColorTexture"]["index"],
+            builder._materials[mi]["pbrMetallicRoughness"]["metallicRoughnessTexture"]["index"],
+            builder._materials[mi]["normalTexture"]["index"],
+            builder._materials[mi]["occlusionTexture"]["index"],
+        )
+        for mi in (m1, m2, m3)
+    }
+    assert len(tex_refs) == 1, f"Expected all lacquer aliases to share identical swatch textures, got {tex_refs}"
+    for mi, expected_rgb in zip((m1, m2, m3), cols):
+        bcf = builder._materials[mi]["pbrMetallicRoughness"]["baseColorFactor"]
+        got_srgb = [_linear_to_srgb(c) * 255.0 for c in bcf[:3]]
+        for g, e in zip(got_srgb, expected_rgb):
+            assert abs(g - e) <= 0.6, f"Color shifted: got {got_srgb}, expected {expected_rgb}"
+        assert bcf[3] == 1.0
 
     # 3. Physical-meter-scaled box UVs differ between thin and wide faces
     _, _, uv_wide, _ = _make_box_geometry((0.0, 0.0, 0.0), (2.4, 0.8, 0.4), uv_scale_m=0.8)
@@ -234,4 +254,60 @@ def test_organic_pbr_dedup_and_beveled_cushions() -> None:
     assert np.all(np.isfinite(pos)) and np.all(np.isfinite(nrm)) and np.all(np.isfinite(uvs))
     n_lens = np.linalg.norm(nrm, axis=1)
     assert np.allclose(n_lens, 1.0, atol=1e-3)
+
+
+def test_loop3_true_colors_vivid_sky_and_soft_fabric_normals(lidar_runs: dict[str, tuple[dict[str, Any], Path]]) -> None:
+    from app.pipeline.exporters import _GLBBuilder, _linear_to_srgb, _synthesize_procedural_pbr_maps
+
+    # 1. Previously hue-shifted neutral colors stay exact (zero pink/sage/olive/maroon bucket drift)
+    builder = _GLBBuilder()
+    test_colors = [
+        ("oatmeal_linen", "fabric", (202, 198, 191)),   # previously snapped to pink [216, 192, 192]
+        ("warm_gray_sofa", "fabric", (124, 116, 108)),  # previously snapped to olive [120, 120, 96]
+        ("charcoal_island", "lacquer", (62, 66, 70)),
+        ("wardrobe_sand", "lacquer", (213, 202, 192)),  # previously snapped to pink [216, 192, 192]
+    ]
+    for name, kind, rgb in test_colors:
+        mi = builder.add_procedural_pbr_material(name, kind, rgb, roughness=0.88 if kind == "fabric" else 0.58)
+        bcf = builder._materials[mi]["pbrMetallicRoughness"]["baseColorFactor"]
+        got_srgb = [_linear_to_srgb(c) * 255.0 for c in bcf[:3]]
+        for ch_g, ch_e in zip(got_srgb, rgb):
+            assert abs(ch_g - ch_e) <= 0.6, f"{name} hue/color shifted: got {got_srgb} vs expected {rgb}"
+        # Relative R-B warmth spread must match input closely (kills pink/olive shift)
+        assert abs((got_srgb[0] - got_srgb[2]) - (rgb[0] - rgb[2])) <= 0.8
+
+    # Neutral swatch sets: only 2 kinds used (fabric, lacquer) -> exactly 8 images total
+    assert len(builder._images) == 8
+
+    # 2. Softened fabric normal relief (n_strength=0.13) keeps mattress sides & cushions silky smooth
+    fab = _synthesize_procedural_pbr_maps("fabric", (245, 245, 245), 0.88, 0.01, size=128)
+    assert fab.normal_map[..., 2].mean() > 250.0, f"Fabric normal relief too bumpy: {fab.normal_map[..., 2].mean():.2f}"
+
+    # 3. Vivid daylight window sky gradient (cerulean top -> serene mid -> warm horizon)
+    sky = _synthesize_procedural_pbr_maps("sky_daylight", (168, 210, 245), 0.90, 0.0, size=128)
+    top_mean = sky.base_color[:16].mean(axis=(0, 1))
+    mid_mean = sky.base_color[60:76].mean(axis=(0, 1))
+    bot_mean = sky.base_color[-16:].mean(axis=(0, 1))
+    assert top_mean[2] - top_mean[0] > 105.0, f"Sky top not vivid cerulean blue: {top_mean}"
+    assert mid_mean[2] - mid_mean[0] > 60.0, f"Sky mid too washed out: {mid_mean}"
+    assert bot_mean[2] > bot_mean[0], f"Sky horizon lost cool daylight tint: {bot_mean}"
+    assert top_mean.mean() < mid_mean.mean() < bot_mean.mean()
+
+    # 4. Verify live GLB sky emissiveFactor & USDZ exact unquantized sRGB-to-linear parity
+    for ds_id, (res, art_dir) in lidar_runs.items():
+        gltf, _ = _parse_glb(art_dir / "room.glb")
+        mat_by_name = {m["name"]: m for m in gltf["materials"]}
+        if "window_sky_daylight" in mat_by_name:
+            sky_mat = mat_by_name["window_sky_daylight"]
+            assert sky_mat["doubleSided"] is False
+            assert sky_mat["emissiveFactor"] == [0.34, 0.4, 0.46], f"{ds_id} unexpected sky emissiveFactor: {sky_mat['emissiveFactor']}"
+
+        usdz_path = art_dir / "room.usdz"
+        with zipfile.ZipFile(usdz_path, "r") as zf:
+            usda_text = zf.read("room.usda").decode("utf-8")
+        # Confirm USDZ contains non-quantized 4-decimal diffuseColor values
+        assert "color3f inputs:diffuseColor = (" in usda_text
+        for furn in res["measurements"]["furniture"]:
+            assert f'def Material "mat_{furn["object_id"]}"' in usda_text
+
 

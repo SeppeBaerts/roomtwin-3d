@@ -66,18 +66,27 @@ def estimate_intrinsics_from_exif(image_path: Path | None, width: int, height: i
     )
 
 
+def _preprocess_gray_for_features(gray: np.ndarray) -> np.ndarray:
+    """Apply gentle CLAHE contrast normalization on dimly-lit frames before keypoint extraction."""
+    if float(np.mean(gray)) < 95.0:
+        clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+        return clahe.apply(gray)
+    return gray
+
+
 def _extract_features(
     gray: np.ndarray,
     use_sift: bool = True,
     max_features: int = 1800,
 ) -> tuple[list[cv2.KeyPoint], np.ndarray | None, str]:
+    gray_in = _preprocess_gray_for_features(gray)
     if use_sift and hasattr(cv2, "SIFT_create"):
         det = cv2.SIFT_create(nfeatures=max_features)
-        kps, desc = det.detectAndCompute(gray, None)
+        kps, desc = det.detectAndCompute(gray_in, None)
         if desc is not None and len(kps) >= 30:
             return list(kps), desc, "sift"
     orb = cv2.ORB_create(nfeatures=max_features)
-    kps, desc = orb.detectAndCompute(gray, None)
+    kps, desc = orb.detectAndCompute(gray_in, None)
     return list(kps), desc, "orb"
 
 
