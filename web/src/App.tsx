@@ -9,6 +9,8 @@ import {
 import { FloorplanPanel } from './components/FloorplanPanel';
 import { FpvTouchControls } from './components/FpvTouchControls';
 import { LeftCaptureDrawer } from './components/LeftCaptureDrawer';
+import { MobileSummaryCard } from './components/MobileSummaryCard';
+import { OnboardingScreen } from './components/OnboardingScreen';
 import { PhotoOverlayBar } from './components/PhotoOverlayBar';
 import { RightInspectorDrawer } from './components/RightInspectorDrawer';
 import { ScaleCalibrationDialog } from './components/ScaleCalibrationDialog';
@@ -36,7 +38,7 @@ import {
   extractSnapCandidates,
   polygonBoundsXZ,
 } from './utils/geometry';
-import { formatArea, formatLength, formatStageLabel } from './utils/units';
+import { formatStageLabel } from './utils/units';
 import { RoomSceneManager } from './viewer/RoomSceneManager';
 
 export function App() {
@@ -88,6 +90,8 @@ export function App() {
 
   const [cameraXZ, setCameraXZ] = useState<Vec2>([0, 0]);
 
+  const inOnboarding = !activeSession && !reconstructing;
+
   const photoFrames = useMemo(
     () => activeSession?.artifacts?.preview_frames ?? [],
     [activeSession],
@@ -111,7 +115,7 @@ export function App() {
       const res = await apiClient.listSessions(50);
       setSessions(res.sessions);
     } catch {
-      // Non-fatal; datasets banner surfaces connectivity issues
+      // Non-fatal; datasets card surfaces backend availability issues
     }
   }, []);
 
@@ -153,7 +157,6 @@ export function App() {
           return next;
         });
       } catch {
-        // Graceful offline local 3D vector measurement fallback
         const candidates = extractSnapCandidates(currentSession.measurements ?? null);
         const accuracyCm =
           currentSession.measurements?.accuracy_estimate.wall_error_bound_cm ?? 2.5;
@@ -177,11 +180,12 @@ export function App() {
     [activeSession, annotations.length, snapToCorners],
   );
 
-  // Keep latest callbacks in refs so Three.js manager never restarts
   const measurePickRef = useRef(handleMeasurePick);
   measurePickRef.current = handleMeasurePick;
 
+  // Mount Three.js manager when studio view is active
   useEffect(() => {
+    if (inOnboarding) return;
     const host = canvasHostRef.current;
     if (!host) return;
     const manager = new RoomSceneManager(host, {
@@ -195,19 +199,40 @@ export function App() {
         setViewerError(state.error);
       },
     });
+    manager.setCameraMode(cameraMode);
+    manager.setRenderMode(renderMode);
+    manager.setLighting(lighting);
+    manager.setExposure(exposure);
+    manager.setCeilingCutaway(ceilingCutaway);
+    manager.setShowWallLabels(showWallLabels);
+    manager.setUnitSystem(unitSystem);
     viewerRef.current = manager;
 
+    if (activeSession?.status === 'completed' && activeSession.artifacts?.glb_url) {
+      void manager.loadSession({
+        sessionId: activeSession.session_id,
+        glbUrl: resolveArtifactUrl(activeSession.artifacts.glb_url, activeSession.revision),
+        plyUrl: activeSession.artifacts.ply_url
+          ? resolveArtifactUrl(activeSession.artifacts.ply_url, activeSession.revision)
+          : null,
+        measurements: activeSession.measurements ?? null,
+        photoFrames: activeSession.artifacts.preview_frames ?? [],
+      });
+    }
+
     return () => {
-      stopSubscription();
       manager.dispose();
       viewerRef.current = null;
     };
-  }, [stopSubscription]);
+    // Intentionally scoped to onboarding/studio transitions so viewer state isn't torn down on UI toggles
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [inOnboarding]);
 
   useEffect(() => {
     void loadDatasets();
     void refreshSessions();
-  }, [loadDatasets, refreshSessions]);
+    return () => stopSubscription();
+  }, [loadDatasets, refreshSessions, stopSubscription]);
 
   useEffect(() => {
     viewerRef.current?.setCameraMode(cameraMode);
@@ -323,7 +348,7 @@ export function App() {
         const ds = datasets.find((d) => d.dataset_id === datasetId);
         const created = await apiClient.createSessionFromDataset(datasetId, {
           mode,
-          name: `${ds?.name ?? datasetId} (${mode === 'lidar_rgbd' ? 'LiDAR' : 'RGB'})`,
+          name: `${ds?.name ?? datasetId} (${mode === 'lidar_rgbd' ? 'LiDAR' : 'Photo'})`,
         });
         trackSession(created);
       } catch (err) {
@@ -380,6 +405,21 @@ export function App() {
     },
     [trackSession],
   );
+
+  const handleNewCapture = useCallback(() => {
+    stopSubscription();
+    viewerRef.current?.clearSession();
+    setActiveSession(null);
+    setReconstructing(false);
+    setMeasureActive(false);
+    setPendingPointA(null);
+    setAnnotations([]);
+    setSelectedEntity(null);
+    setProjectedLabels([]);
+    setCameraMode('dollhouse');
+    setAppError(null);
+    setViewerError(null);
+  }, [stopSubscription]);
 
   const handleSelectEntity = useCallback((nodeName: string) => {
     setSelectedEntity(nodeName);
@@ -440,13 +480,13 @@ export function App() {
     };
   }, [measurements, annotations]);
 
-  const showWelcomeOverlay = !activeSession && !reconstructing;
   const showReconstructingOverlay =
     activeSession && (activeSession.status === 'queued' || activeSession.status === 'processing');
 
   return (
     <div className="studio-shell">
       <TopStudioBar
+        mode={inOnboarding ? 'onboarding' : 'studio'}
         session={activeSession}
         cameraMode={cameraMode}
         onCameraModeChange={(mode) => {
@@ -458,233 +498,272 @@ export function App() {
         unitSystem={unitSystem}
         onUnitSystemChange={setUnitSystem}
         leftOpen={leftOpen}
-        onToggleLeft={() => setLeftOpen((p) => !p)}
+        onToggleLeft={() => {
+          setLeftOpen((prev) => {
+            const next = !prev;
+            if (next && typeof window !== 'undefined' && window.innerWidth < 960) {
+              setRightOpen(false);
+            }
+            return next;
+          });
+        }}
         rightOpen={rightOpen}
-        onToggleRight={() => setRightOpen((p) => !p)}
+        onToggleRight={() => {
+          setRightOpen((prev) => {
+            const next = !prev;
+            if (next && typeof window !== 'undefined' && window.innerWidth < 960) {
+              setLeftOpen(false);
+            }
+            return next;
+          });
+        }}
         hasPhotoFrames={photoFrames.length > 0}
+        measureActive={measureActive}
+        onToggleMeasure={() => setMeasureActive((p) => !p)}
+        onNewCapture={handleNewCapture}
       />
 
-      <main className="studio-workspace">
-        <LeftCaptureDrawer
-          open={leftOpen}
-          onClose={() => setLeftOpen(false)}
+      {inOnboarding ? (
+        <OnboardingScreen
           datasets={datasets}
           datasetsLoading={datasetsLoading}
           datasetsError={datasetsError}
           onRetryDatasets={() => void loadDatasets()}
-          sessions={sessions}
-          activeSession={activeSession}
           reconstructing={reconstructing}
           unitSystem={unitSystem}
           onRunDataset={(id, mode) => void handleRunDataset(id, mode)}
           onRunUpload={(payload) => void handleRunUpload(payload)}
-          onSelectSession={(id) => void handleSelectSession(id)}
-          onOpenScaleCalibration={() => setCalibrateOpen(true)}
         />
-
-        <section className="viewport-stage" aria-label="3D room viewport">
-          <div className="webgl-canvas-host" ref={canvasHostRef} />
-
-          {/* Photo-to-3D Overlay Image (Crossfade or Split Wipe) */}
-          {cameraMode === 'photo' && activePhotoFrame ? (
+      ) : (
+        <main className="studio-workspace">
+          {leftOpen || rightOpen ? (
             <div
-              className="photo-comparison-layer"
+              className="mobile-sheet-backdrop"
               aria-hidden="true"
-              style={
-                photoOverlayStyle === 'crossfade'
-                  ? { opacity: photoOpacity }
-                  : {
-                      opacity: 1,
-                      clipPath: `inset(0 ${Math.max(0, 100 - photoWipePct)}% 0 0)`,
-                    }
-              }
-            >
-              <img
-                src={resolveApiUrl(activePhotoFrame.image_url)}
-                alt={`Captured frame ${activePhotoFrame.frame_id}`}
-                className="photo-comparison-img"
-              />
-            </div>
-          ) : null}
-
-          {cameraMode === 'photo' && activePhotoFrame && photoOverlayStyle === 'split' ? (
-            <div
-              className="photo-wipe-divider"
-              style={{ left: `${photoWipePct}%` }}
-              aria-hidden="true"
+              onClick={() => {
+                setLeftOpen(false);
+                setRightOpen(false);
+              }}
             />
           ) : null}
 
-          <ViewportOverlays labels={cameraMode === 'topdown' ? [] : projectedLabels} />
+          <LeftCaptureDrawer
+            open={leftOpen}
+            onClose={() => setLeftOpen(false)}
+            datasets={datasets}
+            datasetsLoading={datasetsLoading}
+            datasetsError={datasetsError}
+            onRetryDatasets={() => void loadDatasets()}
+            sessions={sessions}
+            activeSession={activeSession}
+            reconstructing={reconstructing}
+            unitSystem={unitSystem}
+            onRunDataset={(id, mode) => void handleRunDataset(id, mode)}
+            onRunUpload={(payload) => void handleRunUpload(payload)}
+            onSelectSession={(id) => void handleSelectSession(id)}
+            onOpenScaleCalibration={() => setCalibrateOpen(true)}
+          />
 
-          {cameraMode === 'topdown' && activeMeasurementsWithLocal ? (
-            <FloorplanPanel
-              measurements={activeMeasurementsWithLocal}
-              svgUrl={
-                activeSession?.artifacts?.floorplan_svg_url
-                  ? resolveArtifactUrl(
-                      activeSession.artifacts.floorplan_svg_url,
-                      activeSession.revision,
-                    )
-                  : null
-              }
-              unitSystem={unitSystem}
-              cameraXZ={cameraXZ}
-              selectedEntity={selectedEntity}
-              onSelectEntity={handleSelectEntity}
-              onTeleportXZ={handleTeleportXZ}
-            />
-          ) : null}
+          <section className="viewport-frame" aria-label="3D room viewport">
+            <div className="viewport-stage">
+              <div className="webgl-canvas-host" ref={canvasHostRef} />
 
-          {/* Error Banner */}
-          {appError || viewerError ? (
-            <div className="viewport-error-banner" role="alert">
-              <div className="error-banner-text">
-                <strong>Error:</strong> {appError ?? viewerError}
-              </div>
-              <div className="error-banner-actions">
-                {appError && lastFailedActionRef.current ? (
-                  <button
-                    type="button"
-                    className="btn-secondary btn-sm"
-                    onClick={() => lastFailedActionRef.current?.()}
-                  >
-                    Retry
-                  </button>
-                ) : null}
-                <button
-                  type="button"
-                  className="btn-secondary btn-sm"
-                  onClick={() => {
-                    setAppError(null);
-                    setViewerError(null);
-                  }}
+              {cameraMode === 'photo' && activePhotoFrame ? (
+                <div
+                  className="photo-comparison-layer"
+                  aria-hidden="true"
+                  style={
+                    photoOverlayStyle === 'crossfade'
+                      ? { opacity: photoOpacity }
+                      : {
+                          opacity: 1,
+                          clipPath: `inset(0 ${Math.max(0, 100 - photoWipePct)}% 0 0)`,
+                        }
+                  }
                 >
-                  Dismiss
-                </button>
-              </div>
-            </div>
-          ) : null}
+                  <img
+                    src={resolveApiUrl(activePhotoFrame.image_url)}
+                    alt={`Captured frame ${activePhotoFrame.frame_id}`}
+                    className="photo-comparison-img"
+                  />
+                </div>
+              ) : null}
 
-          {/* Empty / Welcome Quick-Start State */}
-          {showWelcomeOverlay ? (
-            <div className="viewport-welcome-overlay">
-              <div className="welcome-surface">
-                <p className="welcome-kicker">Spatial Reconstruction Studio</p>
-                <h1 className="welcome-title">Turn room captures into photorealistic 3D spaces</h1>
-                <p className="welcome-copy">
-                  Run a real dual-mode reconstruction on any benchmark room below or upload 3 to 60
-                  multi-view photographs with optional LiDAR or ARCore depth maps.
-                </p>
+              {cameraMode === 'photo' && activePhotoFrame && photoOverlayStyle === 'split' ? (
+                <div
+                  className="photo-wipe-divider"
+                  style={{ left: `${photoWipePct}%` }}
+                  aria-hidden="true"
+                />
+              ) : null}
 
-                {datasets.length > 0 ? (
-                  <div className="welcome-quick-grid">
-                    {datasets.map((ds) => (
-                      <button
-                        key={ds.dataset_id}
-                        type="button"
-                        className="quick-room-btn"
-                        onClick={() => void handleRunDataset(ds.dataset_id, 'lidar_rgbd')}
-                      >
-                        <img src={resolveApiUrl(ds.thumbnail_url)} alt={ds.name} />
-                        <div className="quick-room-meta">
-                          <span className="quick-room-name">{ds.name}</span>
-                          <span className="mono-muted">
-                            {formatArea(ds.ground_truth.floor_area_m2, unitSystem)} | H{' '}
-                            {formatLength(ds.ground_truth.ceiling_height_m, unitSystem)}
-                          </span>
-                        </div>
-                      </button>
-                    ))}
+              <ViewportOverlays labels={cameraMode === 'topdown' ? [] : projectedLabels} />
+
+              {cameraMode === 'topdown' && activeMeasurementsWithLocal ? (
+                <FloorplanPanel
+                  measurements={activeMeasurementsWithLocal}
+                  svgUrl={
+                    activeSession?.artifacts?.floorplan_svg_url
+                      ? resolveArtifactUrl(
+                          activeSession.artifacts.floorplan_svg_url,
+                          activeSession.revision,
+                        )
+                      : null
+                  }
+                  unitSystem={unitSystem}
+                  cameraXZ={cameraXZ}
+                  selectedEntity={selectedEntity}
+                  onSelectEntity={handleSelectEntity}
+                  onTeleportXZ={handleTeleportXZ}
+                />
+              ) : null}
+
+              {appError || viewerError ? (
+                <div className="viewport-error-banner" role="alert">
+                  <div className="error-banner-text">
+                    <strong>Error:</strong> {appError ?? viewerError}
                   </div>
-                ) : null}
-              </div>
+                  <div className="error-banner-actions">
+                    {appError && lastFailedActionRef.current ? (
+                      <button
+                        type="button"
+                        className="btn-secondary btn-sm"
+                        onClick={() => lastFailedActionRef.current?.()}
+                      >
+                        Retry
+                      </button>
+                    ) : null}
+                    <button
+                      type="button"
+                      className="btn-secondary btn-sm"
+                      onClick={() => {
+                        setAppError(null);
+                        setViewerError(null);
+                      }}
+                    >
+                      Dismiss
+                    </button>
+                  </div>
+                </div>
+              ) : null}
+
+              {showReconstructingOverlay ? (
+                <div className="reconstructing-hud" role="status" aria-live="polite">
+                  <div className="section-row-between">
+                    <span className="hud-title">{formatStageLabel(activeSession.current_stage)}</span>
+                    <span className="mono-value">{Math.round(activeSession.progress_pct)}%</span>
+                  </div>
+                  <progress
+                    className="studio-progress"
+                    aria-label="Active reconstruction progress"
+                    value={activeSession.progress_pct}
+                    max={100}
+                  />
+                </div>
+              ) : null}
+
+              {cameraMode === 'fpv' && activeSession?.status === 'completed' ? (
+                <FpvTouchControls
+                  onStep={(fwd, right) => viewerRef.current?.stepMove(fwd, right)}
+                />
+              ) : null}
+
+              {cameraMode === 'photo' && photoFrames.length > 0 ? (
+                <PhotoOverlayBar
+                  frames={photoFrames}
+                  activeFrameId={activePhotoFrameId}
+                  onSelectFrame={handleSelectPhotoFrame}
+                  overlayStyle={photoOverlayStyle}
+                  onOverlayStyleChange={setPhotoOverlayStyle}
+                  opacity={photoOpacity}
+                  onOpacityChange={setPhotoOpacity}
+                  wipePct={photoWipePct}
+                  onWipePctChange={setPhotoWipePct}
+                />
+              ) : null}
+
+              {activeSession?.status === 'completed' &&
+              cameraMode !== 'topdown' &&
+              cameraMode !== 'photo' ? (
+                <div className="viewport-hud-pill" aria-hidden="true">
+                  <span>{cameraMode === 'fpv' ? 'Walkthrough 1.65 m' : 'Dollhouse 3D'}</span>
+                  <span className="hud-sep">|</span>
+                  <span>{renderMode.toUpperCase()}</span>
+                </div>
+              ) : null}
             </div>
-          ) : null}
+          </section>
 
-          {/* Active Reconstruction Status Pill */}
-          {showReconstructingOverlay ? (
-            <div className="reconstructing-hud" role="status" aria-live="polite">
-              <div className="section-row-between">
-                <span className="hud-title">{formatStageLabel(activeSession.current_stage)}</span>
-                <span className="mono-amber">{Math.round(activeSession.progress_pct)}%</span>
-              </div>
-              <progress
-                className="studio-progress"
-                aria-label="Active reconstruction progress"
-                value={activeSession.progress_pct}
-                max={100}
-              />
-            </div>
-          ) : null}
+          <MobileSummaryCard
+            measurements={activeMeasurementsWithLocal}
+            cameraMode={cameraMode}
+            onCameraModeChange={(mode) => {
+              setCameraMode(mode);
+              if (mode === 'photo' && activePhotoFrameId) {
+                viewerRef.current?.setPhotoFrame(activePhotoFrameId);
+              }
+            }}
+            unitSystem={unitSystem}
+            hasPhotoFrames={photoFrames.length > 0}
+            onOpenDetails={() => {
+              setLeftOpen(false);
+              setRightOpen(true);
+            }}
+          />
 
-          {/* On-Screen Walkthrough Controls */}
-          {cameraMode === 'fpv' && activeSession?.status === 'completed' ? (
-            <FpvTouchControls
-              onStep={(fwd, right) => viewerRef.current?.stepMove(fwd, right)}
-            />
-          ) : null}
+          <RightInspectorDrawer
+            open={rightOpen}
+            onClose={() => setRightOpen(false)}
+            measurements={activeMeasurementsWithLocal}
+            artifacts={activeSession?.artifacts}
+            revision={activeSession?.revision}
+            sessionTitle={activeSession?.name}
+            qualityMetrics={activeSession?.quality_metrics}
+            unitSystem={unitSystem}
+            selectedEntity={selectedEntity}
+            onSelectEntity={handleSelectEntity}
+            renderMode={renderMode}
+            onRenderModeChange={setRenderMode}
+            lighting={lighting}
+            onLightingChange={setLighting}
+            exposure={exposure}
+            onExposureChange={setExposure}
+            ceilingCutaway={ceilingCutaway}
+            onCeilingCutawayChange={setCeilingCutaway}
+            showWallLabels={showWallLabels}
+            onShowWallLabelsChange={setShowWallLabels}
+            measureActive={measureActive}
+            onToggleMeasure={() => setMeasureActive((p) => !p)}
+            snapToCorners={snapToCorners}
+            onSnapToCornersChange={setSnapToCorners}
+            hasPendingPoint={Boolean(pendingPointA)}
+            onCancelPending={() => viewerRef.current?.cancelPendingMeasurement()}
+            annotations={annotations}
+            onDeleteAnnotation={handleDeleteAnnotation}
+            onClearAnnotations={handleClearAnnotations}
+            onOpenScaleCalibration={() => {
+              setCalibrateError(null);
+              setCalibrateOpen(true);
+            }}
+          />
+        </main>
+      )}
 
-          {/* Photo Match Controls */}
-          {cameraMode === 'photo' && photoFrames.length > 0 ? (
-            <PhotoOverlayBar
-              frames={photoFrames}
-              activeFrameId={activePhotoFrameId}
-              onSelectFrame={handleSelectPhotoFrame}
-              overlayStyle={photoOverlayStyle}
-              onOverlayStyleChange={setPhotoOverlayStyle}
-              opacity={photoOpacity}
-              onOpacityChange={setPhotoOpacity}
-              wipePct={photoWipePct}
-              onWipePctChange={setPhotoWipePct}
-            />
-          ) : null}
-
-          {/* Bottom-left subtle camera mode readout when live */}
-          {activeSession?.status === 'completed' && cameraMode !== 'topdown' && cameraMode !== 'photo' ? (
-            <div className="viewport-hud-pill" aria-hidden="true">
-              <span>{cameraMode === 'fpv' ? 'FPV 1.65 m' : 'DOLLHOUSE ORBIT'}</span>
-              <span className="hud-sep">|</span>
-              <span>{renderMode.toUpperCase()}</span>
-              <span className="hud-sep">|</span>
-              <span>{lighting.replace('_', ' ').toUpperCase()}</span>
-            </div>
-          ) : null}
-        </section>
-
-        <RightInspectorDrawer
-          open={rightOpen}
-          onClose={() => setRightOpen(false)}
-          measurements={activeMeasurementsWithLocal}
-          qualityMetrics={activeSession?.quality_metrics}
-          unitSystem={unitSystem}
-          selectedEntity={selectedEntity}
-          onSelectEntity={handleSelectEntity}
-          renderMode={renderMode}
-          onRenderModeChange={setRenderMode}
-          lighting={lighting}
-          onLightingChange={setLighting}
-          exposure={exposure}
-          onExposureChange={setExposure}
-          ceilingCutaway={ceilingCutaway}
-          onCeilingCutawayChange={setCeilingCutaway}
-          showWallLabels={showWallLabels}
-          onShowWallLabelsChange={setShowWallLabels}
-          measureActive={measureActive}
-          onToggleMeasure={() => setMeasureActive((p) => !p)}
-          snapToCorners={snapToCorners}
-          onSnapToCornersChange={setSnapToCorners}
-          hasPendingPoint={Boolean(pendingPointA)}
-          onCancelPending={() => viewerRef.current?.cancelPendingMeasurement()}
-          annotations={annotations}
-          onDeleteAnnotation={handleDeleteAnnotation}
-          onClearAnnotations={handleClearAnnotations}
-          onOpenScaleCalibration={() => {
-            setCalibrateError(null);
-            setCalibrateOpen(true);
-          }}
-        />
-      </main>
+      {inOnboarding && (appError || viewerError) ? (
+        <div className="global-toast-error" role="alert">
+          <span>{appError ?? viewerError}</span>
+          <button
+            type="button"
+            className="btn-secondary btn-sm"
+            onClick={() => {
+              setAppError(null);
+              setViewerError(null);
+            }}
+          >
+            Dismiss
+          </button>
+        </div>
+      ) : null}
 
       <ScaleCalibrationDialog
         open={calibrateOpen}

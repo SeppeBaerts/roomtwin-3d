@@ -1,8 +1,10 @@
 import { useState } from 'react';
+import { resolveArtifactUrl } from '../api/client';
 import type {
   LightingAtmosphere,
   MeasurementAnnotation,
   QualityMetrics,
+  ReconstructionArtifacts,
   RenderMode,
   RoomMeasurements,
   UnitSystem,
@@ -21,6 +23,9 @@ interface RightInspectorDrawerProps {
   open: boolean;
   onClose: () => void;
   measurements: RoomMeasurements | null;
+  artifacts: ReconstructionArtifacts | null | undefined;
+  revision?: number | null;
+  sessionTitle?: string;
   qualityMetrics: QualityMetrics | null | undefined;
   unitSystem: UnitSystem;
   selectedEntity: string | null;
@@ -55,17 +60,28 @@ const RENDER_MODES: Array<{ id: RenderMode; label: string }> = [
   { id: 'wireframe', label: 'Wireframe' },
 ];
 
-const LIGHTING_PRESETS: Array<{ id: LightingAtmosphere; label: string; meta: string }> = [
-  { id: 'daylight', label: 'Daylight', meta: '5600K' },
-  { id: 'golden_hour', label: 'Golden Hour', meta: '3400K' },
-  { id: 'evening_warm', label: 'Evening', meta: '2700K' },
-  { id: 'studio_neutral', label: 'Studio', meta: '5000K' },
+const LIGHTING_PRESETS: Array<{ id: LightingAtmosphere; label: string }> = [
+  { id: 'daylight', label: 'Daylight' },
+  { id: 'golden_hour', label: 'Golden Hour' },
+  { id: 'evening_warm', label: 'Evening' },
+  { id: 'studio_neutral', label: 'Studio' },
 ];
+
+function buildAndroidSceneViewerUrl(glbUrl: string, title: string): string {
+  const origin = typeof window !== 'undefined' ? window.location.origin : 'https://roomtwin.local';
+  const absolute = /^https?:\/\//i.test(glbUrl) ? glbUrl : `${origin}${glbUrl.startsWith('/') ? '' : '/'}${glbUrl}`;
+  const encodedFile = encodeURIComponent(absolute);
+  const encodedTitle = encodeURIComponent(title || 'RoomTwin 3D');
+  return `https://arvr.google.com/scene-viewer/1.0?file=${encodedFile}&mode=ar_preferred&title=${encodedTitle}`;
+}
 
 export function RightInspectorDrawer({
   open,
   onClose,
   measurements,
+  artifacts,
+  revision,
+  sessionTitle,
   qualityMetrics,
   unitSystem,
   selectedEntity,
@@ -98,60 +114,93 @@ export function RightInspectorDrawer({
   const summary = measurements?.summary ?? null;
   const accuracy = measurements?.accuracy_estimate ?? null;
 
+  const usdzHref = artifacts?.usdz_url ? resolveArtifactUrl(artifacts.usdz_url, revision) : null;
+  const glbHref = artifacts?.glb_url ? resolveArtifactUrl(artifacts.glb_url, revision) : null;
+  const sceneViewerHref = glbHref
+    ? buildAndroidSceneViewerUrl(glbHref, sessionTitle ?? 'RoomTwin 3D')
+    : null;
+
   return (
-    <aside className="studio-drawer studio-drawer-right" aria-label="Measurements and inspector">
+    <aside className="studio-drawer studio-drawer-right" aria-label="Room metrics and lighting">
       <div className="drawer-header">
-        <span className="drawer-title">Inspector</span>
+        <span className="drawer-title">Room Metrics</span>
         <button
           type="button"
           className="icon-btn icon-btn-sm"
           onClick={onClose}
-          aria-label="Close inspector drawer"
+          aria-label="Close metrics drawer"
         >
           <CloseIcon width={14} height={14} />
         </button>
       </div>
 
       {summary && accuracy ? (
-        <section className="panel-section metrics-grid-section" aria-label="Room metrics summary">
-          <div className="metrics-grid">
-            <div className="metric-cell">
-              <span className="metric-label">Floor Area</span>
-              <span className="metric-value">{formatArea(summary.floor_area_m2, unitSystem)}</span>
-            </div>
-            <div className="metric-cell">
-              <span className="metric-label">Ceiling Height</span>
-              <span className="metric-value">
-                {formatLength(summary.ceiling_height_m, unitSystem)}
-              </span>
-            </div>
-            <div className="metric-cell">
-              <span className="metric-label">Volume</span>
-              <span className="metric-value">{formatVolume(summary.volume_m3, unitSystem)}</span>
-            </div>
-            <div className="metric-cell">
+        <section className="panel-section calm-metrics-section" aria-label="Room metrics summary">
+          <div className="calm-metric-row">
+            <span className="metric-label">Floor Area</span>
+            <span className="metric-hero">{formatArea(summary.floor_area_m2, unitSystem)}</span>
+          </div>
+          <div className="calm-metric-row">
+            <span className="metric-label">Ceiling</span>
+            <span className="metric-hero">{formatLength(summary.ceiling_height_m, unitSystem)}</span>
+          </div>
+          <div className="calm-metric-row">
+            <span className="metric-label">Volume</span>
+            <span className="metric-hero">{formatVolume(summary.volume_m3, unitSystem)}</span>
+          </div>
+          <div className="calm-metric-subgrid">
+            <div>
               <span className="metric-label">Perimeter</span>
-              <span className="metric-value">{formatLength(summary.perimeter_m, unitSystem)}</span>
+              <span className="mono-value">{formatLength(summary.perimeter_m, unitSystem)}</span>
             </div>
-            <div className="metric-cell">
-              <span className="metric-label">Walls</span>
-              <span className="metric-value">{summary.wall_count}</span>
-            </div>
-            <div className="metric-cell">
-              <span className="metric-label">Accuracy Bound</span>
-              <span
-                className={`metric-value ${
-                  accuracy.confidence_level === 'uncalibrated' ? 'is-amber' : ''
-                }`}
-              >
+            <div>
+              <span className="metric-label">Accuracy</span>
+              <span className={`mono-value ${accuracy.confidence_level === 'uncalibrated' ? 'is-accent' : ''}`}>
                 {formatUncertainty(accuracy.wall_error_bound_cm, unitSystem)}
               </span>
             </div>
           </div>
+
+          <div className="quick-mood-block">
+            <span className="section-label">Lighting Mood</span>
+            <div className="calm-pill-group full-width" role="group" aria-label="Quick lighting mood">
+              {LIGHTING_PRESETS.slice(0, 3).map((p) => (
+                <button
+                  key={p.id}
+                  type="button"
+                  aria-pressed={lighting === p.id}
+                  className={`calm-pill-btn calm-pill-sm ${lighting === p.id ? 'is-active' : ''}`}
+                  onClick={() => onLightingChange(p.id)}
+                >
+                  {p.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {usdzHref || sceneViewerHref ? (
+            <div className="ar-links-row">
+              {usdzHref ? (
+                <a rel="ar" href={usdzHref} className="btn-secondary btn-sm ar-link-btn">
+                  View in AR (iOS)
+                </a>
+              ) : null}
+              {sceneViewerHref ? (
+                <a
+                  href={sceneViewerHref}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="btn-secondary btn-sm ar-link-btn"
+                >
+                  View in AR (Android)
+                </a>
+              ) : null}
+            </div>
+          ) : null}
         </section>
       ) : (
-        <section className="panel-section metrics-grid-section">
-          <p className="muted-copy">Reconstruct or select a room to inspect metric geometry.</p>
+        <section className="panel-section">
+          <p className="muted-copy">Select a room to inspect exact metric geometry.</p>
         </section>
       )}
 
@@ -348,7 +397,7 @@ export function RightInspectorDrawer({
               <p className="hint-copy">
                 {hasPendingPoint
                   ? 'Click Point B in the 3D scene to finalize measurement. Press Esc to cancel.'
-                  : 'Hover surfaces to preview magnetic snap reticle, then click Point A.'}
+                  : 'Hover surfaces to preview corner snap reticle, then click Point A.'}
               </p>
             ) : null}
 
@@ -390,7 +439,7 @@ export function RightInspectorDrawer({
                       </button>
                     </div>
                     <div className="section-row-between">
-                      <span className="mono-amber">{formatLength(ann.distance_m, unitSystem)}</span>
+                      <span className="mono-accent">{formatLength(ann.distance_m, unitSystem)}</span>
                       <span className="mono-muted">
                         {formatUncertainty(ann.accuracy_bound_cm, unitSystem)}
                       </span>
@@ -432,11 +481,10 @@ export function RightInspectorDrawer({
                     key={p.id}
                     type="button"
                     aria-pressed={lighting === p.id}
-                    className={`atmosphere-btn ${lighting === p.id ? 'is-active' : ''}`}
+                    className={`pill-btn ${lighting === p.id ? 'is-active' : ''}`}
                     onClick={() => onLightingChange(p.id)}
                   >
-                    <span>{p.label}</span>
-                    <span className="mono-muted">{p.meta}</span>
+                    {p.label}
                   </button>
                 ))}
               </div>

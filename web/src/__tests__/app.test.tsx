@@ -301,32 +301,40 @@ describe('RoomTwin 3D Studio App', () => {
     vi.unstubAllGlobals();
   });
 
-  it('renders welcome state with all 3 benchmark rooms and transitions to live inspector after reconstruction', async () => {
+  it('renders onboarding screen with mobile camera capture and 3 benchmark rooms, then enters studio view', async () => {
     const user = userEvent.setup();
     render(<App />);
 
     await waitFor(() => {
-      expect(screen.getAllByText('Modern Living Room').length).toBeGreaterThanOrEqual(1);
-      expect(screen.getAllByText('L-Shaped Kitchen').length).toBeGreaterThanOrEqual(1);
-      expect(screen.getAllByText('Master Bedroom').length).toBeGreaterThanOrEqual(1);
+      expect(screen.getByText('Upload your room capture')).toBeInTheDocument();
+      expect(screen.getByText('Modern Living Room')).toBeInTheDocument();
+      expect(screen.getByText('L-Shaped Kitchen')).toBeInTheDocument();
+      expect(screen.getByText('Master Bedroom')).toBeInTheDocument();
     });
 
-    // Launch reconstruction from welcome quick-start button
-    const reconstructBtns = screen.getAllByRole('button', { name: /Reconstruct Room/i });
-    await user.click(reconstructBtns[0]);
+    // Mobile camera input supports rear environment camera capture
+    const camInput = screen.getByTestId('mobile-camera-input');
+    expect(camInput).toHaveAttribute('capture', 'environment');
+
+    // Launch reconstruction from onboarding CTA
+    await user.click(screen.getByRole('button', { name: 'Reconstruct 3D Room' }));
 
     await waitFor(() => {
-      expect(screen.getByText('22.68 m2')).toBeInTheDocument();
+      expect(screen.getAllByText('22.68 m2').length).toBeGreaterThanOrEqual(1);
       expect(screen.getByText('North Wall')).toBeInTheDocument();
       expect(screen.getByText('Sectional Sofa')).toBeInTheDocument();
     });
 
+    // Verify iOS Quick Look AR link uses rel="ar"
+    const iosArLink = screen.getByRole('link', { name: 'View in AR (iOS)' });
+    expect(iosArLink).toHaveAttribute('rel', 'ar');
+
     // Toggle unit system from Metric m to Imperial ft
     await user.click(screen.getByRole('button', { name: 'Imperial ft' }));
-    expect(screen.getByText('244.1 ft2')).toBeInTheDocument();
+    expect(screen.getAllByText('244.1 ft2').length).toBeGreaterThanOrEqual(1);
 
     // Switch to Floorplan view and verify interactive SVG blueprint renders
-    await user.click(screen.getByRole('tab', { name: 'Floorplan' }));
+    await user.click(screen.getAllByRole('tab', { name: 'Floorplan' })[0]);
     expect(screen.getByRole('region', { name: '2D Metric Floorplan' })).toBeInTheDocument();
     expect(screen.getByRole('img', { name: 'Interactive metric room floorplan' })).toBeInTheDocument();
 

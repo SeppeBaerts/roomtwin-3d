@@ -71,6 +71,7 @@ export function LeftCaptureDrawer({
   const [uploadValidationError, setUploadValidationError] = useState<string | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const cameraInputRef = useRef<HTMLInputElement>(null);
   const depthInputRef = useRef<HTMLInputElement>(null);
   const manifestInputRef = useRef<HTMLInputElement>(null);
 
@@ -93,17 +94,15 @@ export function LeftCaptureDrawer({
         lower.endsWith('.jpg') ||
         lower.endsWith('.jpeg') ||
         lower.endsWith('.png') ||
-        lower.endsWith('.webp')
+        lower.endsWith('.webp') ||
+        lower.endsWith('.heic')
       ) {
         images.push(file);
       }
     }
 
     if (images.length > 0) {
-      setUploadFrames((prev) => {
-        const merged = [...prev, ...images].slice(0, 60);
-        return merged;
-      });
+      setUploadFrames((prev) => [...prev, ...images].slice(0, 60));
       setUploadValidationError(null);
     }
     if (depths.length > 0) {
@@ -125,7 +124,7 @@ export function LeftCaptureDrawer({
 
   const handleUploadSubmit = () => {
     if (uploadFrames.length < 3) {
-      setUploadValidationError('Select at least 3 RGB room photos to run reconstruction.');
+      setUploadValidationError('Select at least 3 room photos to run reconstruction.');
       return;
     }
     if (uploadFrames.length > 60) {
@@ -157,14 +156,14 @@ export function LeftCaptureDrawer({
     : -1;
 
   return (
-    <aside className="studio-drawer studio-drawer-left" aria-label="Capture and datasets">
+    <aside className="studio-drawer studio-drawer-left" aria-label="Spaces and capture">
       <div className="drawer-header">
-        <span className="drawer-title">Capture Studio</span>
+        <span className="drawer-title">Spaces and Capture</span>
         <button
           type="button"
           className="icon-btn icon-btn-sm"
           onClick={onClose}
-          aria-label="Close capture drawer"
+          aria-label="Close spaces drawer"
         >
           <CloseIcon width={14} height={14} />
         </button>
@@ -178,7 +177,7 @@ export function LeftCaptureDrawer({
           className={`drawer-tab ${drawerTab === 'datasets' ? 'is-active' : ''}`}
           onClick={() => setDrawerTab('datasets')}
         >
-          Rooms
+          Spaces
         </button>
         <button
           type="button"
@@ -202,15 +201,15 @@ export function LeftCaptureDrawer({
 
       <div className="drawer-scroll">
         {activeSession ? (
-          <section className="panel-section telemetry-section" aria-label="Pipeline telemetry">
+          <section className="panel-section" aria-label="Pipeline telemetry">
             <div className="section-row-between">
-              <span className="section-label">Pipeline Telemetry</span>
+              <span className="section-label">Reconstruction</span>
               <span
                 className={`status-text ${
                   activeSession.status === 'failed'
                     ? 'is-error'
                     : activeSession.status === 'processing' || activeSession.status === 'queued'
-                      ? 'is-amber'
+                      ? 'is-accent'
                       : 'is-muted'
                 }`}
               >
@@ -285,14 +284,10 @@ export function LeftCaptureDrawer({
 
         {drawerTab === 'datasets' ? (
           <section className="panel-section" aria-label="Benchmark rooms">
-            <div className="section-row-between">
-              <span className="section-label">Benchmark Rooms</span>
-            </div>
-
-            <div className="segmented-control full-width" role="group" aria-label="Reconstruction mode">
+            <div className="calm-pill-group full-width" role="group" aria-label="Reconstruction mode">
               <button
                 type="button"
-                className={`segmented-btn ${datasetMode === 'lidar_rgbd' ? 'is-active' : ''}`}
+                className={`calm-pill-btn calm-pill-sm ${datasetMode === 'lidar_rgbd' ? 'is-active' : ''}`}
                 aria-pressed={datasetMode === 'lidar_rgbd'}
                 onClick={() => setDatasetMode('lidar_rgbd')}
               >
@@ -300,19 +295,18 @@ export function LeftCaptureDrawer({
               </button>
               <button
                 type="button"
-                className={`segmented-btn ${datasetMode === 'rgb_only' ? 'is-active' : ''}`}
+                className={`calm-pill-btn calm-pill-sm ${datasetMode === 'rgb_only' ? 'is-active' : ''}`}
                 aria-pressed={datasetMode === 'rgb_only'}
                 onClick={() => setDatasetMode('rgb_only')}
               >
-                RGB-Only Photos
+                Photo Only
               </button>
             </div>
 
             {datasetsLoading ? (
               <div className="skeleton-stack" aria-busy="true" aria-label="Loading benchmark rooms">
-                <div className="skeleton-block" />
-                <div className="skeleton-block" />
-                <div className="skeleton-block" />
+                <div className="calm-skeleton-card" />
+                <div className="calm-skeleton-card" />
               </div>
             ) : datasetsError ? (
               <div className="inline-error" role="alert">
@@ -337,37 +331,33 @@ export function LeftCaptureDrawer({
                   return (
                     <article
                       key={ds.dataset_id}
-                      className={`dataset-row ${isActive ? 'is-active' : ''}`}
+                      className={`dataset-card ${isActive ? 'is-active' : ''}`}
                     >
-                      <div className="dataset-thumb-wrap">
+                      <div className="dataset-card-top">
                         <img
                           src={resolveApiUrl(ds.thumbnail_url)}
                           alt={ds.name}
                           className="dataset-thumb"
                           loading="lazy"
                         />
-                      </div>
-                      <div className="dataset-body">
-                        <div className="section-row-between">
+                        <div className="dataset-body">
                           <h3 className="dataset-name">{ds.name}</h3>
-                          <span className="mono-muted">{ds.frame_count}f</span>
+                          <p className="dataset-metrics mono-muted">
+                            {formatArea(ds.ground_truth.floor_area_m2, unitSystem)} | H{' '}
+                            {formatLength(ds.ground_truth.ceiling_height_m, unitSystem)}
+                          </p>
                         </div>
-                        <p className="dataset-metrics mono-muted">
-                          {formatArea(ds.ground_truth.floor_area_m2, unitSystem)} | H{' '}
-                          {formatLength(ds.ground_truth.ceiling_height_m, unitSystem)} |{' '}
-                          {ds.ground_truth.wall_count}w
-                        </p>
-                        <button
-                          type="button"
-                          className="btn-primary btn-sm full-width"
-                          disabled={reconstructing}
-                          onClick={() => onRunDataset(ds.dataset_id, datasetMode)}
-                        >
-                          {reconstructing && activeSession?.dataset_id === ds.dataset_id
-                            ? 'Reconstructing...'
-                            : `Reconstruct ${ds.layout_type === 'l_shaped' ? 'L-Room' : 'Room'}`}
-                        </button>
                       </div>
+                      <button
+                        type="button"
+                        className="btn-primary btn-sm full-width"
+                        disabled={reconstructing}
+                        onClick={() => onRunDataset(ds.dataset_id, datasetMode)}
+                      >
+                        {reconstructing && activeSession?.dataset_id === ds.dataset_id
+                          ? 'Reconstructing...'
+                          : 'Reconstruct Room'}
+                      </button>
                     </article>
                   );
                 })}
@@ -378,10 +368,8 @@ export function LeftCaptureDrawer({
 
         {drawerTab === 'upload' ? (
           <section className="panel-section" aria-label="Custom upload studio">
-            <span className="section-label">Multi-View Upload</span>
-
             <div
-              className={`dropzone ${dragActive ? 'is-drag-active' : ''}`}
+              className={`calm-dropzone calm-dropzone-compact ${dragActive ? 'is-drag-active' : ''}`}
               onDragOver={(e) => {
                 e.preventDefault();
                 setDragActive(true);
@@ -389,27 +377,39 @@ export function LeftCaptureDrawer({
               onDragLeave={() => setDragActive(false)}
               onDrop={handleDrop}
             >
-              <UploadIcon width={20} height={20} />
-              <p className="dropzone-title">Drop 3 to 60 room photos</p>
-              <p className="dropzone-sub">JPEG, PNG, WebP. Optional 16-bit depth PNGs + manifest.json</p>
-              <div className="dropzone-actions">
+              <div className="dropzone-icon-wrap" aria-hidden="true">
+                <UploadIcon width={20} height={20} />
+              </div>
+              <p className="calm-dropzone-title">Drop 3 to 60 room photos</p>
+              <p className="calm-dropzone-sub">Optional depth PNGs and manifest.json</p>
+              <div className="calm-dropzone-actions">
                 <button
                   type="button"
                   className="btn-secondary btn-sm"
                   onClick={() => fileInputRef.current?.click()}
                 >
-                  Select Photos
+                  Browse Files
                 </button>
                 <button
                   type="button"
                   className="btn-secondary btn-sm"
+                  onClick={() => cameraInputRef.current?.click()}
+                >
+                  Capture
+                </button>
+              </div>
+              <div className="calm-dropzone-extras">
+                <button
+                  type="button"
+                  className="text-btn"
                   onClick={() => depthInputRef.current?.click()}
                 >
                   Depth Maps
                 </button>
+                <span className="dot-sep" aria-hidden="true">|</span>
                 <button
                   type="button"
-                  className="btn-secondary btn-sm"
+                  className="text-btn"
                   onClick={() => manifestInputRef.current?.click()}
                 >
                   Manifest
@@ -418,8 +418,19 @@ export function LeftCaptureDrawer({
               <input
                 ref={fileInputRef}
                 type="file"
-                accept="image/jpeg,image/png,image/webp"
+                accept="image/*"
                 multiple
+                hidden
+                onChange={(e) => {
+                  if (e.target.files) handleIncomingFiles(e.target.files);
+                }}
+              />
+              <input
+                ref={cameraInputRef}
+                type="file"
+                accept="image/*"
+                multiple
+                capture="environment"
                 hidden
                 onChange={(e) => {
                   if (e.target.files) handleIncomingFiles(e.target.files);
@@ -450,8 +461,8 @@ export function LeftCaptureDrawer({
             </div>
 
             <div className="upload-counts mono-muted">
-              <span>RGB Frames: {uploadFrames.length}</span>
-              <span>Depth Maps: {uploadDepths.length}</span>
+              <span>Photos: {uploadFrames.length}</span>
+              <span>Depth: {uploadDepths.length}</span>
               <span>Manifest: {uploadManifest ? uploadManifest.name : 'None'}</span>
             </div>
 
@@ -475,7 +486,7 @@ export function LeftCaptureDrawer({
                   value={uploadSensorMode}
                   onChange={(e) => setUploadSensorMode(e.target.value as SensorMode)}
                 >
-                  <option value="rgb_only">RGB Only</option>
+                  <option value="rgb_only">Photo Only</option>
                   <option value="lidar_rgbd">LiDAR RGB-D</option>
                   <option value="arcore_depth">ARCore Depth</option>
                 </select>
@@ -530,7 +541,6 @@ export function LeftCaptureDrawer({
 
         {drawerTab === 'sessions' ? (
           <section className="panel-section" aria-label="Recent sessions">
-            <span className="section-label">Recent Sessions</span>
             {sessions.length === 0 ? (
               <div className="empty-state-block">
                 <p>No reconstruction sessions yet.</p>
@@ -539,7 +549,7 @@ export function LeftCaptureDrawer({
                   className="btn-secondary btn-sm"
                   onClick={() => setDrawerTab('datasets')}
                 >
-                  Browse Rooms
+                  Browse Spaces
                 </button>
               </div>
             ) : (

@@ -201,7 +201,7 @@ export class RoomSceneManager {
     this.callbacks = callbacks;
 
     this.scene = new THREE.Scene();
-    this.scene.background = new THREE.Color('#0b0c0e');
+    this.scene.background = new THREE.Color('#ebe8e2');
 
     const width = Math.max(1, container.clientWidth || 1280);
     const height = Math.max(1, container.clientHeight || 720);
@@ -311,19 +311,19 @@ export class RoomSceneManager {
 
   private buildWelcomeStage(): void {
     this.clearGroup(this.stageGroup);
-    const grid = new THREE.GridHelper(18, 36, 0x3b352c, 0x1c1f26);
+    const grid = new THREE.GridHelper(18, 36, 0xcac3b6, 0xddd8ce);
     grid.position.y = 0;
     const mat = grid.material as THREE.Material;
     mat.transparent = true;
-    mat.opacity = 0.65;
+    mat.opacity = 0.72;
     this.stageGroup.add(grid);
 
     const floorPlane = new THREE.Mesh(
       new THREE.PlaneGeometry(18, 18),
       new THREE.MeshStandardMaterial({
-        color: '#101216',
+        color: '#e7e3db',
         roughness: 0.94,
-        metalness: 0.04,
+        metalness: 0.02,
       }),
     );
     floorPlane.rotation.x = -Math.PI / 2;
@@ -334,7 +334,7 @@ export class RoomSceneManager {
     const originRing = new THREE.Mesh(
       new THREE.RingGeometry(0.45, 0.48, 48),
       new THREE.MeshBasicMaterial({
-        color: '#e6a84c',
+        color: '#8a6234',
         transparent: true,
         opacity: 0.55,
         side: THREE.DoubleSide,
@@ -455,7 +455,7 @@ export class RoomSceneManager {
     const portals = this.measurements?.light_portals ?? [];
 
     const preset = this.lighting;
-    let bgHex = '#0b0c0e';
+    let bgHex = '#ebe8e2';
     let hemiSky = 0xdbeafe;
     let hemiGround = 0x5c4c3a;
     let hemiIntensity = 0.72;
@@ -466,7 +466,7 @@ export class RoomSceneManager {
     let portalBoost = 1.0;
 
     if (preset === 'golden_hour') {
-      bgHex = '#0e0c0a';
+      bgHex = '#e6dfd5';
       hemiSky = 0xffcfa0;
       hemiGround = 0x4b3524;
       hemiIntensity = 0.58;
@@ -476,7 +476,7 @@ export class RoomSceneManager {
       fillIntensity = 0.48;
       portalBoost = 1.35;
     } else if (preset === 'evening_warm') {
-      bgHex = '#07080c';
+      bgHex = '#1b1f27';
       hemiSky = 0x3b4d71;
       hemiGround = 0x3b2a1e;
       hemiIntensity = 0.38;
@@ -486,7 +486,7 @@ export class RoomSceneManager {
       fillIntensity = 0.95;
       portalBoost = 0.25;
     } else if (preset === 'studio_neutral') {
-      bgHex = '#101216';
+      bgHex = '#edece8';
       hemiSky = 0xf4f6f8;
       hemiGround = 0x6b7078;
       hemiIntensity = 0.95;

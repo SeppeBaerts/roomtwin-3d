@@ -27,7 +27,7 @@ export function FloorplanPanel({
   const [zoom, setZoom] = useState(1);
 
   const bounds = polygonBoundsXZ(measurements.floor_polygon_xz);
-  const padding = 1.0;
+  const padding = 1.05;
   const viewW = bounds.width + padding * 2;
   const viewH = bounds.depth + padding * 2;
   const minX = bounds.minX - padding;
@@ -44,7 +44,6 @@ export function FloorplanPanel({
     const rect = svg.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return;
 
-    // Account for preserveAspectRatio="xMidYMid meet"
     const scale = Math.min(rect.width / scaleW, rect.height / scaleH);
     const renderedW = scaleW * scale;
     const renderedH = scaleH * scale;
@@ -65,18 +64,18 @@ export function FloorplanPanel({
         <div className="floorplan-title-group">
           <span className="section-label">2D Metric Blueprint</span>
           <span className="mono-muted">
-            {formatArea(measurements.summary.floor_area_m2, unitSystem)} | Click room interior to
+            {formatArea(measurements.summary.floor_area_m2, unitSystem)} | Click interior to
             teleport
           </span>
         </div>
 
         <div className="floorplan-actions">
           {svgUrl ? (
-            <div className="segmented-control" role="group" aria-label="Floorplan source">
+            <div className="calm-pill-group" role="group" aria-label="Floorplan source">
               <button
                 type="button"
                 aria-pressed={viewKind === 'interactive'}
-                className={`segmented-btn ${viewKind === 'interactive' ? 'is-active' : ''}`}
+                className={`calm-pill-btn calm-pill-sm ${viewKind === 'interactive' ? 'is-active' : ''}`}
                 onClick={() => setViewKind('interactive')}
               >
                 Interactive
@@ -84,7 +83,7 @@ export function FloorplanPanel({
               <button
                 type="button"
                 aria-pressed={viewKind === 'artifact'}
-                className={`segmented-btn ${viewKind === 'artifact' ? 'is-active' : ''}`}
+                className={`calm-pill-btn calm-pill-sm ${viewKind === 'artifact' ? 'is-active' : ''}`}
                 onClick={() => setViewKind('artifact')}
               >
                 Server SVG
@@ -140,7 +139,6 @@ export function FloorplanPanel({
             role="img"
             aria-label="Interactive metric room floorplan"
           >
-            {/* Subtle metric grid */}
             <defs>
               <pattern
                 id="metric-grid"
@@ -151,22 +149,26 @@ export function FloorplanPanel({
                 <path
                   d="M 1 0 L 0 0 0 1"
                   fill="none"
-                  stroke="rgba(255,255,255,0.06)"
+                  stroke="#e5e1d8"
                   strokeWidth="0.02"
                 />
               </pattern>
             </defs>
-            <rect x={minX - 4} y={minZ - 4} width={viewW + 8} height={viewH + 8} fill="url(#metric-grid)" />
+            <rect
+              x={minX - 4}
+              y={minZ - 4}
+              width={viewW + 8}
+              height={viewH + 8}
+              fill="url(#metric-grid)"
+            />
 
-            {/* Room floor footprint */}
             <polygon
               points={polygonPointsStr}
-              fill="rgba(230, 168, 76, 0.08)"
+              fill="#f1eee7"
               stroke="none"
               style={{ cursor: 'pointer' }}
             />
 
-            {/* Furniture footprints */}
             {measurements.furniture.map((item) => {
               const [cx, , cz] = item.center_xyz;
               const [wx, , wz] = item.dimensions_xyz;
@@ -187,16 +189,16 @@ export function FloorplanPanel({
                     y={-wz * 0.5}
                     width={wx}
                     height={wz}
-                    rx={0.04}
-                    fill={isSelected ? 'rgba(230,168,76,0.34)' : 'rgba(245,239,230,0.1)'}
-                    stroke={isSelected ? '#e6a84c' : 'rgba(245,239,230,0.45)'}
+                    rx={0.05}
+                    fill={isSelected ? '#e8dfd1' : '#ffffff'}
+                    stroke={isSelected ? '#1c1b19' : '#c9c3b8'}
                     strokeWidth={0.035}
                   />
                   <text
                     x={0}
-                    y={0.04}
+                    y={0.05}
                     textAnchor="middle"
-                    fill="#d6d3ce"
+                    fill="#6e6a63"
                     fontSize={0.16}
                     fontFamily="ui-monospace, SFMono-Regular, monospace"
                   >
@@ -206,7 +208,6 @@ export function FloorplanPanel({
               );
             })}
 
-            {/* Structural wall segments + metric length labels */}
             {measurements.walls.map((wall) => {
               const [x1, z1] = wall.start_xz;
               const [x2, z2] = wall.end_xz;
@@ -214,8 +215,8 @@ export function FloorplanPanel({
               const mz = (z1 + z2) * 0.5;
               const nx = wall.inward_normal[0];
               const nz = wall.inward_normal[2];
-              const lx = mx - nx * 0.34;
-              const lz = mz - nz * 0.34;
+              const lx = mx - nx * 0.36;
+              const lz = mz - nz * 0.36;
               const isSelected = selectedEntity === wall.mesh_node_name;
               return (
                 <g
@@ -231,7 +232,7 @@ export function FloorplanPanel({
                     y1={z1}
                     x2={x2}
                     y2={z2}
-                    stroke={isSelected ? '#e6a84c' : '#f5efe6'}
+                    stroke={isSelected ? '#8a6234' : '#1c1b19'}
                     strokeWidth={isSelected ? 0.13 : 0.095}
                     strokeLinecap="square"
                   />
@@ -239,7 +240,7 @@ export function FloorplanPanel({
                     x={lx}
                     y={lz + 0.05}
                     textAnchor="middle"
-                    fill={isSelected ? '#e6a84c' : '#f5efe6'}
+                    fill={isSelected ? '#8a6234' : '#1c1b19'}
                     fontSize={0.21}
                     fontFamily="ui-monospace, SFMono-Regular, monospace"
                   >
@@ -249,7 +250,6 @@ export function FloorplanPanel({
               );
             })}
 
-            {/* Openings (windows & doors) */}
             {measurements.openings.map((op) => {
               const wall = measurements.walls.find((w) => w.wall_id === op.wall_id);
               if (!wall) return null;
@@ -268,14 +268,13 @@ export function FloorplanPanel({
                   y1={cz - uz * half}
                   x2={cx + ux * half}
                   y2={cz + uz * half}
-                  stroke={op.opening_type === 'window' ? '#7cc4fa' : '#e6a84c'}
+                  stroke={op.opening_type === 'window' ? '#5e8fa8' : '#8a6234'}
                   strokeWidth={0.14}
                   strokeDasharray={op.opening_type === 'door' ? '0.16 0.09' : undefined}
                 />
               );
             })}
 
-            {/* User placed laser measurements */}
             {measurements.annotations.map((ann) => (
               <g key={ann.annotation_id}>
                 <line
@@ -283,23 +282,22 @@ export function FloorplanPanel({
                   y1={ann.snapped_point_a[2]}
                   x2={ann.snapped_point_b[0]}
                   y2={ann.snapped_point_b[2]}
-                  stroke="#e6a84c"
+                  stroke="#8a6234"
                   strokeWidth={0.04}
                   strokeDasharray="0.12 0.08"
                 />
-                <circle cx={ann.snapped_point_a[0]} cy={ann.snapped_point_a[2]} r={0.06} fill="#e6a84c" />
-                <circle cx={ann.snapped_point_b[0]} cy={ann.snapped_point_b[2]} r={0.06} fill="#e6a84c" />
+                <circle cx={ann.snapped_point_a[0]} cy={ann.snapped_point_a[2]} r={0.06} fill="#8a6234" />
+                <circle cx={ann.snapped_point_b[0]} cy={ann.snapped_point_b[2]} r={0.06} fill="#8a6234" />
               </g>
             ))}
 
-            {/* Current camera marker */}
             <circle
               cx={cameraXZ[0]}
               cy={cameraXZ[1]}
               r={0.12}
-              fill="#e6a84c"
-              stroke="#0b0c0e"
-              strokeWidth={0.04}
+              fill="#1c1b19"
+              stroke="#ffffff"
+              strokeWidth={0.045}
             />
           </svg>
         )}
